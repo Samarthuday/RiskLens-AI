@@ -187,8 +187,10 @@ class Store:
             rows = db.execute("""
                 SELECT t.*, p.probability AS model_probability, p.model_version AS scored_model_version,
                        p.created_at AS scored_at, i.investigation_id,
+                       i.created_at AS case_created_at,
                        json_extract(i.report_json, '$.status') AS case_status,
                        json_extract(i.report_json, '$.review_decision') AS review_decision,
+                       json_extract(i.report_json, '$.recommended_action') AS recommended_action,
                        p.probability AS latest_probability
                 FROM transactions t
                 LEFT JOIN predictions p ON p.prediction_id = (
@@ -217,8 +219,10 @@ class Store:
             rows = db.execute("""
                 SELECT t.*, p.probability AS model_probability, p.model_version AS scored_model_version,
                        p.created_at AS scored_at, i.investigation_id,
+                       i.created_at AS case_created_at,
                        json_extract(i.report_json, '$.status') AS case_status,
                        json_extract(i.report_json, '$.review_decision') AS review_decision,
+                       json_extract(i.report_json, '$.recommended_action') AS recommended_action,
                        p.probability AS latest_probability
                 FROM transactions t
                 LEFT JOIN predictions p ON p.prediction_id=(SELECT prediction_id FROM predictions WHERE transaction_id=t.transaction_id ORDER BY prediction_id DESC LIMIT 1)

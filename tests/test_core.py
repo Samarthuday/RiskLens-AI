@@ -158,10 +158,16 @@ def test_server_transaction_search_finds_matching_record_beyond_latest_500(tmp_p
                 1, "USD", "USD", "US", "US", "Transfer", "fixture", "manual", "2020-01-01T00:00:00+00:00")],
         )
     client = TestClient(app)
+    created_case = client.post("/api/v1/investigations", json={"transaction_id": "old_unique_case"})
+    assert created_case.status_code == 200
     response = client.get("/api/v1/transactions?limit=10&q=old_unique_case")
     assert response.status_code == 200
     assert response.json()["total"] == 1
-    assert [row["transaction_id"] for row in response.json()["items"]] == ["old_unique_case"]
+    older_case = response.json()["items"][0]
+    assert older_case["transaction_id"] == "old_unique_case"
+    assert older_case["investigation_id"] == created_case.json()["investigation_id"]
+    assert older_case["case_status"] == "open"
+    assert older_case["case_created_at"]
 
 
 def test_cold_start_and_single_history_do_not_create_reassuring_amount_evidence(tmp_path):
