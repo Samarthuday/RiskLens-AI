@@ -46,6 +46,15 @@ def test_simulator_reproducibility():
     assert all("fraud" not in row.model_dump(mode="json") for row in first)
 
 
+def test_guided_simulator_scenarios_are_named_and_reproducible():
+    explainable = Simulator(12).reset("explainable", 36)
+    assert all(item.sender_id == "acct_003" and item.receiver_id == "merchant_01" for item in explainable)
+    assert {item.payment_currency for item in explainable} == {"USD"}
+    cold_start = Simulator(12).reset("insufficient_history", 36)
+    assert cold_start[-1].sender_id == "acct_new_035"
+    assert all(item.sender_id != cold_start[-1].sender_id for item in cold_start[:-1])
+
+
 def test_policy_costs_are_bounded_and_budgeted():
     costs = PolicyCosts(false_positive=1, missed_event=100, manual_review=0.25)
     threshold = cost_optimal_review_threshold(costs)
@@ -135,6 +144,26 @@ def test_transaction_investigation_and_review_persist(tmp_path):
     assert client.get("/api/v1/monitoring/metrics").json()["investigation_count"] == 1
 
 
+def test_server_transaction_search_finds_matching_record_beyond_latest_500(tmp_path):
+    app = create_app(tmp_path / "missing.joblib", tmp_path / "older-search.sqlite3")
+    with app.state.store.connect() as db:
+        db.executemany(
+            """INSERT INTO transactions (transaction_id,timestamp,sender_id,receiver_id,amount,payment_currency,
+               received_currency,sender_location,receiver_location,payment_type,description,source,created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            [(f"new_{index:04d}", f"2025-02-{(index % 27) + 1:02d}T00:00:00+00:00", "recent_sender",
+              "recent_receiver", 1, "USD", "USD", "US", "US", "Transfer", "fixture", "manual",
+              "2025-02-28T00:00:00+00:00") for index in range(510)]
+            + [("old_unique_case", "2020-01-01T00:00:00+00:00", "archived_sender", "archived_receiver",
+                1, "USD", "USD", "US", "US", "Transfer", "fixture", "manual", "2020-01-01T00:00:00+00:00")],
+        )
+    client = TestClient(app)
+    response = client.get("/api/v1/transactions?limit=10&q=old_unique_case")
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    assert [row["transaction_id"] for row in response.json()["items"]] == ["old_unique_case"]
+
+
 def test_cold_start_and_single_history_do_not_create_reassuring_amount_evidence(tmp_path):
     app = create_app(tmp_path / "missing.joblib", tmp_path / "cold.sqlite3")
     client = TestClient(app)
@@ -155,6 +184,60 @@ def test_cold_start_and_single_history_do_not_create_reassuring_amount_evidence(
     e03 = next(item for item in second["evidence"] if item["evidence_id"] == "E-03")
     assert "unavailable" in e03["statement"].lower()
     assert not any("standard deviation" in item.lower() for item in second["counter_evidence"])
+
+
+def test_large_negative_amount_deviation_is_not_called_typical(tmp_path):
+    app = create_app(tmp_path / "missing.joblib", tmp_path / "negative-deviation.sqlite3")
+    client = TestClient(app)
+    event_time = datetime(2025, 7, 1, tzinfo=timezone.utc)
+    for index, amount in enumerate((90, 100, 110)):
+        app.state.store.add_transaction(tx(f"negative_prior_{index}", event_time - timedelta(days=3-index), amount=amount).model_dump(mode="python"))
+    app.state.store.add_transaction(tx("negative_deviation_case", event_time, amount=1).model_dump(mode="python"))
+    response = client.post("/api/v1/investigations", json={"transaction_id": "negative_deviation_case"})
+    assert response.status_code == 200
+    report = response.json()
+    assert next(item for item in report["evidence"] if item["evidence_id"] == "E-03")["numeric_value"] < -1
+    assert not any("within one standard deviation" in item.lower() for item in report["counter_evidence"])
+
+
+def test_investigation_assistant_accepts_intent_and_returns_backend_rendered_evidence(tmp_path, monkeypatch):
+    import app.main as main_module
+    from app.config import Settings
+    from app.llm import render_selected_evidence
+
+    settings = Settings()
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    app = create_app(tmp_path / "missing.joblib", tmp_path / "assistant.sqlite3")
+    client = TestClient(app)
+    client.post("/api/v1/simulation/reset?scenario=burst&count=36")
+    target = client.get("/api/v1/transactions?limit=1").json()["items"][0]
+    report = client.post("/api/v1/investigations", json={"transaction_id": target["transaction_id"]}).json()
+
+    settings.allow_synthetic_llm = True
+    settings.llm_base_url = "https://example.invalid/v1"
+    settings.llm_api_key = "test-key"
+    settings.llm_model = "test-model"
+
+    class FakeProvider:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def synthesize(self, candidates, intent):
+            chosen = next(item for item in candidates if item["category"] == "counter-evidence")
+            ids = [chosen["evidence_id"]]
+            return {"summary": render_selected_evidence(candidates, ids), "evidence_ids": ids,
+                    "latency_ms": 1.0, "token_usage": 12, "estimated_cost": None,
+                    "provider": "test-provider"}
+
+    monkeypatch.setattr(main_module, "OpenAICompatibleProvider", FakeProvider)
+    result = client.post(f"/api/v1/investigations/{report['investigation_id']}/assistant",
+                         json={"intent": "challenge_alert"})
+    assert result.status_code == 200, result.text
+    assert result.json()["intent"] == "challenge_alert"
+    assert "[CE-" in result.json()["summary"]
+    invalid = client.post(f"/api/v1/investigations/{report['investigation_id']}/assistant",
+                          json={"intent": "approve_payment"})
+    assert invalid.status_code == 422
 
 
 def test_api_policy_simulator_does_not_claim_supervised_metrics(tmp_path):
@@ -280,6 +363,13 @@ def test_policy_api_rejects_non_finite_or_non_numeric_probabilities(tmp_path, in
     response = client.post("/api/v1/policies/simulate", content=json.dumps({"probabilities": invalid}, allow_nan=True),
                            headers={"content-type": "application/json"})
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize("invalid", [None, 42, True, {"value": 0.4}])
+def test_policy_api_rejects_non_array_probability_shapes_with_422(tmp_path, invalid):
+    client = TestClient(create_app(tmp_path / "missing.joblib", tmp_path / "db.sqlite3"))
+    response = client.post("/api/v1/policies/simulate", json={"probabilities": invalid})
+    assert response.status_code == 422
     assert isinstance(response.json()["detail"], list)
 
 
@@ -386,6 +476,23 @@ def test_online_features_cover_exact_window_boundaries_ties_and_missing_history(
     empty = build_feature_vector(current, [])
     assert empty["sender_txn_count_24h"] == 0
     assert empty["sender_counterparty_hhi"] == 0
+
+
+def test_online_feature_categories_normalize_case_and_whitespace_consistently():
+    current = {
+        "timestamp": "2025-06-01T12:00:00+00:00", "sender_id": " sender_a ", "receiver_id": " receiver_b ",
+        "amount": 25, "payment_currency": " usd ", "received_currency": "USD ",
+        "sender_location": " US ", "receiver_location": "GB ", "payment_type": " Transfer ",
+    }
+    history = [{
+        "timestamp": "2025-06-01T11:00:00+00:00", "sender_id": "sender_a", "receiver_id": "receiver_b",
+        "amount": 50, "payment_currency": "USD", "received_currency": "USD", "sender_location": "US",
+        "receiver_location": "GB", "payment_type": "Transfer",
+    }]
+    result = build_feature_vector(current, history)
+    assert result["sender_txn_count_24h"] == 1
+    assert result["Payment_currency"] == "USD"
+    assert result["Payment_type"] == "Transfer"
 
 
 def test_all_online_feature_values_match_hand_checked_source_transform_fixture():

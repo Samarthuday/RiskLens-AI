@@ -15,10 +15,10 @@ class Simulator:
         self.rng = random.Random(seed)
         self.index = 0
         self.running = False
-        self.scenario: Literal["routine", "burst"] = "burst"
+        self.scenario: Literal["routine", "burst", "explainable", "insufficient_history"] = "burst"
         self.base_time = datetime(2025, 1, 15, 8, tzinfo=timezone.utc)
 
-    def reset(self, scenario: Literal["routine", "burst"] = "burst", count: int = 36) -> list[TransactionCreate]:
+    def reset(self, scenario: Literal["routine", "burst", "explainable", "insufficient_history"] = "burst", count: int = 36) -> list[TransactionCreate]:
         self.rng = random.Random(self.seed)
         self.index = 0
         self.running = False
@@ -42,21 +42,23 @@ class Simulator:
         for _ in range(count):
             index = self.index
             burst = self.scenario == "burst" and 24 <= index < 31
-            sender = "acct_003" if burst else self.rng.choice(accounts)
-            receiver = f"merchant_{self.rng.randrange(8):02d}" if burst else self.rng.choice(accounts)
+            explainable = self.scenario == "explainable"
+            cold_start = self.scenario == "insufficient_history" and index == 35
+            sender = "acct_003" if burst or explainable else "acct_new_035" if cold_start else self.rng.choice(accounts)
+            receiver = "merchant_01" if explainable else f"merchant_{self.rng.randrange(8):02d}" if burst else self.rng.choice(accounts)
             timestamp = self.base_time + timedelta(minutes=index * 17 if not burst else 500 + (index - 24) * 3)
-            amount = round(self.rng.lognormvariate(4.0, 0.9), 2)
+            amount = round(self.rng.uniform(90, 110), 2) if explainable else round(self.rng.lognormvariate(4.0, 0.9), 2)
             if burst:
                 amount = round(self.rng.uniform(4500, 12500), 2)
-            currency = self.rng.choice(["USD", "EUR", "GBP"])
-            receive_currency = currency if self.rng.random() > 0.12 else self.rng.choice(["USD", "EUR", "GBP"])
-            sender_location = self.rng.choice(["US", "GB", "DE", "IN"])
-            receiver_location = sender_location if self.rng.random() > 0.14 else self.rng.choice(["US", "GB", "DE", "IN"])
+            currency = "USD" if explainable else self.rng.choice(["USD", "EUR", "GBP"])
+            receive_currency = currency if explainable or self.rng.random() > 0.12 else self.rng.choice(["USD", "EUR", "GBP"])
+            sender_location = "US" if explainable else self.rng.choice(["US", "GB", "DE", "IN"])
+            receiver_location = sender_location if explainable or self.rng.random() > 0.14 else self.rng.choice(["US", "GB", "DE", "IN"])
             records.append(TransactionCreate(
                 transaction_id=f"sim_{self.seed}_{index:05d}", timestamp=timestamp,
                 sender_id=sender, receiver_id=receiver, amount=amount, payment_currency=currency,
                 received_currency=receive_currency, sender_location=sender_location,
-                receiver_location=receiver_location, payment_type=self.rng.choice(["Transfer", "Card", "Wallet"]),
+                receiver_location=receiver_location, payment_type="Card" if explainable else self.rng.choice(["Transfer", "Card", "Wallet"]),
                 description="Synthetic generated payment event", source="simulator",
             ))
             self.index += 1

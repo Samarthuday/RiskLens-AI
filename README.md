@@ -113,20 +113,24 @@ The local service listens on port 7860. To enable model scoring, mount the trust
 |---|---|---|
 | GET | `/health`, `/ready` | Liveness and readiness |
 | GET | `/api/v1/model/metadata` | Runtime artifact state and separately labelled research results |
-| POST/GET | `/api/v1/transactions` | Ingest and list transactions |
+| POST/GET | `/api/v1/transactions` | Ingest and search the full transaction store (`q`, `limit`, `offset`) |
 | GET | `/api/v1/transactions/{id}` | Retrieve a transaction |
 | POST | `/api/v1/risk/score` | Score a stored transaction using the compatible model |
 | POST/GET | `/api/v1/investigations` | Create and list evidence reports |
 | GET | `/api/v1/investigations/{id}` | Retrieve a persisted report |
+| POST | `/api/v1/investigations/{id}/assistant` | Optional intent-specific evidence selection for synthetic cases |
 | GET | `/api/v1/investigations/{id}/trace` | Retrieve investigation workflow events |
 | POST | `/api/v1/cases/{id}/review` | Persist analyst disposition |
 | GET | `/api/v1/monitoring/metrics`, `/api/v1/monitoring/drift` | Measured local observability and guarded drift comparison |
 | POST | `/api/v1/policies/simulate` | Compare expected costs from supplied probabilities and assumptions |
 | POST | `/api/v1/simulation/{start,pause,step,reset}` | Control the seeded demo stream |
+| POST | `/api/v1/webhooks/razorpay` | Receive signed Test Mode events |
+| GET | `/api/v1/payments`, `/api/v1/payments/events`, `/api/v1/payments/{id}/events` | Inspect protected lifecycle records and unprocessed delivery receipts |
+| POST/GET/DELETE | `/api/v1/payments/session` | Establish, check, or end the owner read session |
 | GET | `/api/v1/evaluation/results` | Pinned offline research metrics and provenance |
 
 See the interactive docs at `/api/docs` and examples in [docs/api.md](docs/api.md).
-The optional local MCP server and client configuration are documented in [docs/mcp.md](docs/mcp.md). The fixed investigation workflow is not an autonomous agent; the optional LLM only summarizes evidence.
+The optional local MCP server and client configuration are documented in [docs/mcp.md](docs/mcp.md). The bounded investigation workflow is not an autonomous agent. The opt-in LLM selects backend-owned evidence for explain, challenge, or missing-information intents; it cannot calculate scores, take payment actions, or author factual prose.
 
 ## Architecture and quantitative methodology
 

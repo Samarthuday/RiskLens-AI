@@ -21,10 +21,12 @@ def test_v2_batch_feature_builder_matches_online_point_in_time_contract(tmp_path
     source = tmp_path / "tiny.csv"
     output = tmp_path / "features.parquet"
     rows = [
-        ["09:00:00", "2025-01-01", "sender_a", "receiver_1", "100", "USD", "USD", "US", "US", "Transfer", "0", "Normal"],
+        ["09:00:00", "2025-01-01", " sender_a ", "receiver_1", "100", " usd ", "USD ", " US ", "US", " Transfer ", "0", "Normal"],
         ["09:00:00", "2025-01-01", "sender_a", "receiver_2", "50", "USD", "USD", "US", "US", "Transfer", "0", "Normal"],
-        ["10:00:00", "2025-01-01", "sender_a", "receiver_3", "200", "USD", "USD", "US", "US", "Transfer", "1", "Suspicious"],
+        ["10:00:00", "2025-01-01", "sender_a", "receiver_3", "200", "usd ", " USD", "US", " US ", "Transfer ", "1", "Suspicious"],
         ["10:00:00", "2025-01-01", "sender_a", "receiver_4", "300", "USD", "USD", "US", "US", "Transfer", "0", "Normal"],
+        ["11:00:00", "2025-01-01", "sender_a", "receiver_5", "25", "USD", "USD", "US", "US", "Transfer", "0.5", "Invalid label"],
+        ["12:00:00", "2025-01-01", "sender_a", "receiver_6", "25", "US1", "USD", "US", "US", "Transfer", "0", "Invalid currency"],
     ]
     with source.open("w", newline="") as stream:
         writer = csv.writer(stream)
@@ -51,6 +53,9 @@ def test_v2_batch_feature_builder_matches_online_point_in_time_contract(tmp_path
             assert value == online[feature]
     assert actual["Is_laundering"] == 1
     assert manifest["feature_schema_version"] == "risklens-causal-v2"
+    assert manifest["row_count"] == 4
+    assert manifest["rejection_reason_counts_nonexclusive"]["invalid_label"] == 1
+    assert manifest["rejection_reason_counts_nonexclusive"]["invalid_context"] == 1
     assert manifest["timestamp_tie_policy"].startswith("All same-timestamp")
     assert json.loads(output.with_suffix(".parquet.manifest.json").read_text())["dataset_sha256"] == manifest["dataset_sha256"]
 

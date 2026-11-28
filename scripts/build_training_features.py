@@ -16,15 +16,15 @@ FEATURE_QUERY = r"""
 WITH raw AS (
   SELECT
     TRY_CAST(try_strptime("Date" || ' ' || "Time", '%Y-%m-%d %H:%M:%S') AS TIMESTAMP) AS timestamp,
-    CAST(Sender_account AS VARCHAR) AS Sender_account,
-    CAST(Receiver_account AS VARCHAR) AS Receiver_account,
+    trim(CAST(Sender_account AS VARCHAR)) AS Sender_account,
+    trim(CAST(Receiver_account AS VARCHAR)) AS Receiver_account,
     TRY_CAST(Amount AS DOUBLE) AS Amount,
-    CAST(Payment_currency AS VARCHAR) AS Payment_currency,
-    CAST(Received_currency AS VARCHAR) AS Received_currency,
-    CAST(Sender_bank_location AS VARCHAR) AS Sender_bank_location,
-    CAST(Receiver_bank_location AS VARCHAR) AS Receiver_bank_location,
-    CAST(Payment_type AS VARCHAR) AS Payment_type,
-    TRY_CAST(Is_laundering AS TINYINT) AS Is_laundering
+    upper(trim(CAST(Payment_currency AS VARCHAR))) AS Payment_currency,
+    upper(trim(CAST(Received_currency AS VARCHAR))) AS Received_currency,
+    trim(CAST(Sender_bank_location AS VARCHAR)) AS Sender_bank_location,
+    trim(CAST(Receiver_bank_location AS VARCHAR)) AS Receiver_bank_location,
+    trim(CAST(Payment_type AS VARCHAR)) AS Payment_type,
+    TRY_CAST(Is_laundering AS DOUBLE) AS Is_laundering
   FROM read_csv_auto(__RAW_PATH__, header=true, all_varchar=true)
 ),
 base AS (
@@ -124,7 +124,7 @@ SELECT
   COALESCE(pair_transaction_count, 0) AS pair_transaction_count,
   sender_counterparty_hhi,
   Payment_type, Payment_currency, Received_currency, Sender_bank_location, Receiver_bank_location,
-  timestamp, Is_laundering
+  timestamp, CAST(Is_laundering AS TINYINT) AS Is_laundering
 FROM joined ORDER BY timestamp
 """
 
@@ -151,18 +151,18 @@ def build_features(source: Path, destination: Path) -> dict:
     quality = con.execute(f"""SELECT COUNT(*) AS raw_rows,
         COUNT_IF(try_strptime(\"Date\" || ' ' || \"Time\", '%Y-%m-%d %H:%M:%S') IS NULL) AS invalid_timestamp,
         COUNT_IF(TRY_CAST(Amount AS DOUBLE) IS NULL OR NOT isfinite(TRY_CAST(Amount AS DOUBLE)) OR TRY_CAST(Amount AS DOUBLE)<=0) AS invalid_amount,
-        COUNT_IF(TRY_CAST(Is_laundering AS INTEGER) NOT IN (0,1) OR TRY_CAST(Is_laundering AS INTEGER) IS NULL) AS invalid_label,
+        COUNT_IF(TRY_CAST(Is_laundering AS DOUBLE) NOT IN (0,1) OR TRY_CAST(Is_laundering AS DOUBLE) IS NULL) AS invalid_label,
         COUNT_IF(NULLIF(trim(Sender_account),'') IS NULL OR NULLIF(trim(Receiver_account),'') IS NULL
-          OR NOT regexp_full_match(Payment_currency,'[A-Za-z]{{3}}') OR NOT regexp_full_match(Received_currency,'[A-Za-z]{{3}}')
-          OR NOT regexp_full_match(Sender_bank_location,'[A-Za-z0-9_-]{{2,8}}')
-          OR NOT regexp_full_match(Receiver_bank_location,'[A-Za-z0-9_-]{{2,8}}') OR NULLIF(trim(Payment_type),'') IS NULL) AS invalid_context,
+          OR NOT regexp_full_match(upper(trim(Payment_currency)),'[A-Za-z]{{3}}') OR NOT regexp_full_match(upper(trim(Received_currency)),'[A-Za-z]{{3}}')
+          OR NOT regexp_full_match(trim(Sender_bank_location),'[A-Za-z0-9_-]{{2,8}}')
+          OR NOT regexp_full_match(trim(Receiver_bank_location),'[A-Za-z0-9_-]{{2,8}}') OR NULLIF(trim(Payment_type),'') IS NULL) AS invalid_context,
         COUNT_IF(try_strptime(\"Date\" || ' ' || \"Time\", '%Y-%m-%d %H:%M:%S') IS NOT NULL
           AND TRY_CAST(Amount AS DOUBLE)>0 AND isfinite(TRY_CAST(Amount AS DOUBLE))
-          AND TRY_CAST(Is_laundering AS INTEGER) IN (0,1)
+          AND TRY_CAST(Is_laundering AS DOUBLE) IN (0,1)
           AND NULLIF(trim(Sender_account),'') IS NOT NULL AND NULLIF(trim(Receiver_account),'') IS NOT NULL
-          AND regexp_full_match(Payment_currency,'[A-Za-z]{{3}}') AND regexp_full_match(Received_currency,'[A-Za-z]{{3}}')
-          AND regexp_full_match(Sender_bank_location,'[A-Za-z0-9_-]{{2,8}}')
-          AND regexp_full_match(Receiver_bank_location,'[A-Za-z0-9_-]{{2,8}}') AND NULLIF(trim(Payment_type),'') IS NOT NULL) AS accepted_rows
+          AND regexp_full_match(upper(trim(Payment_currency)),'[A-Za-z]{{3}}') AND regexp_full_match(upper(trim(Received_currency)),'[A-Za-z]{{3}}')
+          AND regexp_full_match(trim(Sender_bank_location),'[A-Za-z0-9_-]{{2,8}}')
+          AND regexp_full_match(trim(Receiver_bank_location),'[A-Za-z0-9_-]{{2,8}}') AND NULLIF(trim(Payment_type),'') IS NOT NULL) AS accepted_rows
         FROM read_csv_auto('{escaped}', header=true, all_varchar=true)""").fetchone()
     con.execute(f"COPY ({query}) TO '{str(destination.resolve()).replace(chr(39), chr(39) * 2)}' (FORMAT PARQUET, COMPRESSION ZSTD)")
     rows = con.execute(f"SELECT COUNT(*) FROM read_parquet('{str(destination.resolve())}')").fetchone()[0]

@@ -2169,3 +2169,27 @@ svg {
 .area-chart:hover .chart-point {
   opacity: 1;
 }
+.guided-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  margin: 20px 0;
+  border-left: 4px solid var(--accent, #3c8e6d);
+}
+
+.guided-card h2 {
+  margin: 6px 0;
+}
+
+.guided-card p {
+  margin: 6px 0;
+  max-width: 760px;
+}
+
+@media (max-width: 640px) {
+  .guided-card {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}

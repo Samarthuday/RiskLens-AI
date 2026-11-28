@@ -26,6 +26,11 @@ class TransactionCreate(BaseModel):
     def strip_description(cls, value: str) -> str:
         return value.strip()
 
+    @field_validator("sender_id", "receiver_id", "sender_location", "receiver_location", "payment_type")
+    @classmethod
+    def trim_categories(cls, value: str) -> str:
+        return value.strip()
+
     @field_validator("timestamp")
     @classmethod
     def require_timezone(cls, value: datetime) -> datetime:
@@ -34,7 +39,7 @@ class TransactionCreate(BaseModel):
     @field_validator("payment_currency", "received_currency")
     @classmethod
     def uppercase_currency(cls, value: str) -> str:
-        value = value.upper()
+        value = value.strip().upper()
         if not value.isalpha():
             raise ValueError("currency must contain three letters")
         return value
@@ -135,6 +140,11 @@ class TransactionScoreRequest(BaseModel):
     transaction_id: str = Field(min_length=4, max_length=64)
 
 
+class InvestigationAssistantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    intent: Literal["explain_concern", "challenge_alert", "identify_missing_information"]
+
+
 class PolicySimulationRequest(BaseModel):
     probabilities: list[float] = Field(min_length=1, max_length=10000)
     alert_budget: float = Field(default=0.005, gt=0, le=1, allow_inf_nan=False)
@@ -146,6 +156,8 @@ class PolicySimulationRequest(BaseModel):
     @field_validator("probabilities", mode="before")
     @classmethod
     def require_json_numbers(cls, values):
+        if not isinstance(values, list):
+            raise ValueError("probabilities must be a JSON array of numbers")
         if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in values):
             raise ValueError("probabilities must contain JSON numbers, not strings or booleans")
         return values

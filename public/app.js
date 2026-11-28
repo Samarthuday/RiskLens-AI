@@ -63,7 +63,11 @@ const state = {
   cases: [],
   caseTotal: 0,
   paymentOwner: false,
+  paymentSessionChecked: false,
+  assistantResponse: null,
+  assistantPending: "",
   payments: [],
+  paymentReceipts: [],
   paymentEvents: {},
   selectedPayment: "",
   paymentError: "",
@@ -73,6 +77,7 @@ const state = {
   simulation: { running: false, scenario: "burst" },
   total: 0,
   query: "",
+  searchRequest: 0,
   currency: "all",
   status: "all",
   payment: "all",
@@ -92,6 +97,8 @@ const state = {
   streamTimer: null,
   refreshing: false,
   lastUpdated: null,
+  lastAttempt: null,
+  panelUpdated: {},
   policyDraft: null,
   policyResult: null,
 };
@@ -173,6 +180,15 @@ const post = (path, body) =>
 function badge(text, tone = "neutral") {
   return `<span class="badge ${tone}">${esc(text)}</span>`;
 }
+function providerAmount(subunits, currency) {
+  let minor = 2;
+  try {
+    minor = new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits;
+  } catch {
+    // Keep the exact subunit value visible beside this display fallback.
+  }
+  return `${new Intl.NumberFormat("en-IN", { minimumFractionDigits: minor, maximumFractionDigits: minor }).format(numeric(subunits) / (10 ** minor))} ${esc(currency)}`;
+}
 function statusBadge(tx) {
   if (tx.review_decision === "escalated") return badge("Escalated", "red");
   if (tx.case_status === "reviewed") return badge("Reviewed", "green");
@@ -183,10 +199,20 @@ function scoreCell(tx) {
   const p = tx.model_probability;
   if (p === null || p === undefined)
     return `<span class="badge neutral">Unscored</span>`;
-  return `<span class="score"><span class="score-line"><i style="width:${Math.max(2, p * 100)}%;background:${p >= 0.2 ? "#b87e64" : "#579b75"}"></i></span>${(p * 100).toFixed(2)}%</span>`;
+  return `<span class="score"><span class="score-line"><i style="width:${Math.max(2, p * 100)}%;background:#657a79"></i></span>${(p * 100).toFixed(2)}%</span>`;
 }
 function latestCase(transactionId) {
   return state.cases.find((c) => c.transaction_id === transactionId);
+}
+function attentionReason(transaction) {
+  const c = latestCase(transaction.transaction_id);
+  if (transaction.model_probability === null || transaction.model_probability === undefined)
+    return "Unscored · no model result";
+  if (c?.review_decision === "escalated") return "Analyst escalated · follow-up needed";
+  if (c?.status === "open") return "Investigation open · awaiting analyst disposition";
+  if (c?.recommended_action === "insufficient_evidence") return "Insufficient evidence · abstain";
+  if (transaction.model_probability >= 0.2) return "Demonstration model band · inspect evidence";
+  return "No active review disposition";
 }
 function empty(title, description, action = "") {
   return `<div class="empty-state"><span data-icon="${action ? "search" : "briefcase"}"></span><h3>${esc(title)}</h3><p>${esc(description)}</p>${action}</div>`;
@@ -198,7 +224,7 @@ function stat(title, value, note, name = "chart") {
   return `<article class="card stat"><div class="stat-top"><span>${title}</span><span class="stat-icon">${icon(name)}</span></div><div class="stat-value">${value}</div><div class="stat-note">${note}</div></article>`;
 }
 function streamControls() {
-  return `<select id="scenario-select" aria-label="Demo scenario"><option value="burst" ${state.simulation.scenario === "burst" ? "selected" : ""}>Burst scenario</option><option value="routine" ${state.simulation.scenario === "routine" ? "selected" : ""}>Routine scenario</option></select><button class="button" data-action="reset" title="Reset simulated transactions and their cases">${icon("refresh")}Reset</button><button class="button primary" data-action="stream">${icon(state.streamTimer ? "pause" : "play")}${state.streamTimer ? "Pause stream" : "Start stream"}</button>`;
+  return `<select id="scenario-select" aria-label="Demo scenario"><option value="burst" ${state.simulation.scenario === "burst" ? "selected" : ""}>Unusual transaction burst</option><option value="routine" ${state.simulation.scenario === "routine" ? "selected" : ""}>Routine activity</option><option value="explainable" ${state.simulation.scenario === "explainable" ? "selected" : ""}>Unusual but explainable activity</option><option value="insufficient_history" ${state.simulation.scenario === "insufficient_history" ? "selected" : ""}>Insufficient history</option></select><button class="button" data-action="reset" title="Reset simulated transactions and their cases">${icon("refresh")}Reset</button><button class="button primary" data-action="stream">${icon(state.streamTimer ? "pause" : "play")}${state.streamTimer ? "Pause stream" : "Start stream"}</button>`;
 }
 function renderOverview() {
   const m = state.metrics;
@@ -211,6 +237,7 @@ function renderOverview() {
       streamControls(),
     ) +
     `<div class="stats-grid">${stat("Transactions stored", number(m.transaction_count), `${number(state.transactions.length)} in the recent activity window`, "arrows")}${stat("Open investigations", number(m.open_cases), "Cases awaiting an analyst decision", "briefcase")}${stat("Reviews completed", number(reviewed), totalCases ? `<strong>${Math.round((reviewed / totalCases) * 100)}%</strong> of saved investigations` : "Create a case to begin reviewing", "check")}${stat("Model coverage", m.unique_transactions_scored ? `${Math.round((m.unique_transactions_scored / Math.max(m.transaction_count, 1)) * 100)}%` : "—", state.meta?.runtime_model_loaded ? `${number(m.unique_transactions_scored)} unique transactions scored` : "Evidence mode · model not installed", "shield")}</div>` +
+    `<article class="card padded guided-card"><div><div class="eyebrow">FIRST-TIME WALKTHROUGH</div><h2>Explore a guided investigation</h2><p>Load a reproducible synthetic scenario, inspect the newest transaction, review its evidence and save an analyst disposition. The workflow uses ${state.meta?.runtime_model_loaded ? "the installed model plus evidence" : "evidence-only mode"}; it never invents a probability.</p><p class="view-note">Selected: ${esc(document.getElementById("scenario-select")?.selectedOptions?.[0]?.textContent || state.simulation.scenario)}</p></div><button class="button primary" data-action="guided-investigation">${icon("spark")}Start investigation</button></article>` +
     `<div class="chart-grid">${renderVolumeChart()}${renderReviewChart()}</div>` +
     renderTransactionTable(true) +
     `<div class="bottom-grid"><article class="card"><div class="card-head"><div><h2>Recent investigations</h2><p>Your latest saved cases and analyst decisions</p></div><button class="link-button" data-nav="cases">View inbox ${icon("chevron")}</button></div><div class="activity-list">${
@@ -326,12 +353,20 @@ function filteredTransactions() {
         (state.status === "uninvestigated" && !t.investigation_id) ||
         (state.status === "open" && t.case_status === "open") ||
         (state.status === "reviewed" && t.case_status === "reviewed") ||
-        (state.status === "escalated" && t.review_decision === "escalated"))
+        (state.status === "escalated" && t.review_decision === "escalated") ||
+        (state.status === "insufficient_evidence" && latestCase(t.transaction_id)?.recommended_action === "insufficient_evidence"))
     );
   });
   return rows.sort((a, b) => {
-    const va = state.sort === "amount" ? a.amount : a.timestamp;
-    const vb = state.sort === "amount" ? b.amount : b.timestamp;
+    const value = (row) => {
+      if (state.sort === "amount") return row.amount;
+      if (state.sort === "risk") return row.model_probability ?? -1;
+      if (state.sort === "case_age") return latestCase(row.transaction_id)?.created_at || "9999";
+      if (state.sort === "review_state") return row.review_decision === "escalated" ? 3 : row.case_status === "open" ? 2 : row.case_status === "reviewed" ? 1 : 0;
+      return row.timestamp;
+    };
+    const va = value(a);
+    const vb = value(b);
     return (
       (va < vb
         ? -1
@@ -375,7 +410,7 @@ function renderTransactionTable(compact = false) {
           )
           .join("")}</select>`
       : ""
-  }</div><div class="table-scroll"><table><thead><tr><th scope="col">Transaction ID</th><th scope="col"><button data-sort="timestamp">Event time ${icon("sort")}</button></th><th scope="col">Sender / Receiver</th><th scope="col"><button data-sort="amount">Amount ${icon("sort")}</button></th><th scope="col">Model probability</th><th scope="col">Case status</th><th scope="col"><span class="screen-reader">Actions</span></th></tr></thead><tbody>${displayed.map((t) => `<tr><td><button class="txn-link" data-transaction="${esc(t.transaction_id)}">${esc(t.transaction_id)}</button><span class="cell-secondary">${esc(t.payment_type)}</span></td><td>${esc(timeOnly(t.timestamp))}<span class="cell-secondary">${esc(new Date(t.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" }))} · UTC</span></td><td><div class="party-cell"><span class="party-avatar">${esc(t.sender_id.slice(-2))}</span><div><span class="party-name">${esc(t.sender_id)}</span><span class="cell-secondary">to ${esc(t.receiver_id)}</span></div></div></td><td class="amount-cell">${amount(t.amount)}<span class="currency-text">${esc(t.payment_currency)}</span></td><td>${scoreCell(t)}</td><td>${statusBadge(t)}</td><td><button class="icon-button" data-transaction="${esc(t.transaction_id)}" aria-label="Investigate ${esc(t.transaction_id)}">${icon("chevron")}</button></td></tr>`).join("") || `<tr><td colspan="7">${state.transactions.length ? empty("No matching transactions", "Try another search or clear your filters.", `<button class="button" data-action="clear-filters">Clear filters</button>`) : empty("Ready for your first transaction", "Load a reproducible synthetic scenario to explore the workspace.", `<button class="button primary" data-action="seed">Load sample activity</button>`)}</td></tr>`}</tbody></table></div><div class="table-pagination"><span>${rows.length ? `${(state.tablePage - 1) * pageSize + 1}–${Math.min(state.tablePage * pageSize, rows.length)} of ${number(rows.length)} transactions` : "0 transactions"}${state.total > state.transactions.length ? ` · latest ${state.transactions.length} of ${number(state.total)} stored` : ""}</span><div class="pagination-buttons"><button class="icon-button" data-table-page="-1" aria-label="Previous page" ${state.tablePage === 1 ? "disabled" : ""}>${icon("left")}</button><span>${state.tablePage} / ${maxPage}</span><button class="icon-button" data-table-page="1" aria-label="Next page" ${state.tablePage === maxPage ? "disabled" : ""}>${icon("chevron")}</button></div></div></article>`;
+  }</div><div class="table-scroll"><table><thead><tr><th scope="col">Transaction ID</th><th scope="col"><button data-sort="timestamp">Event time ${icon("sort")}</button></th><th scope="col">Sender / Receiver</th><th scope="col"><button data-sort="amount">Amount ${icon("sort")}</button></th><th scope="col"><button data-sort="risk">Model probability ${icon("sort")}</button></th><th scope="col"><button data-sort="case_age">Case age ${icon("sort")}</button></th><th scope="col"><button data-sort="review_state">Review state ${icon("sort")}</button></th><th scope="col">Reason for attention</th><th scope="col"><span class="screen-reader">Actions</span></th></tr></thead><tbody>${displayed.map((t) => `<tr><td><button class="txn-link" data-transaction="${esc(t.transaction_id)}">${esc(t.transaction_id)}</button><span class="cell-secondary">${esc(t.payment_type)}</span></td><td>${esc(timeOnly(t.timestamp))}<span class="cell-secondary">${esc(new Date(t.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" }))} · UTC</span></td><td><div class="party-cell"><span class="party-avatar">${esc(t.sender_id.slice(-2))}</span><div><span class="party-name">${esc(t.sender_id)}</span><span class="cell-secondary">to ${esc(t.receiver_id)}</span></div></div></td><td class="amount-cell">${amount(t.amount)}<span class="currency-text">${esc(t.payment_currency)}</span></td><td>${scoreCell(t)}</td><td>${latestCase(t.transaction_id) ? esc(dateTime(latestCase(t.transaction_id).created_at)) : "—"}</td><td>${statusBadge(t)}</td><td>${esc(attentionReason(t))}</td><td><button class="icon-button" data-transaction="${esc(t.transaction_id)}" aria-label="Investigate ${esc(t.transaction_id)}">${icon("chevron")}</button></td></tr>`).join("") || `<tr><td colspan="10">${state.transactions.length ? empty("No matching transactions", "Try another search or clear your filters.", `<button class="button" data-action="clear-filters">Clear filters</button>`) : empty("Ready for your first transaction", "Load a reproducible synthetic scenario to explore the workspace.", `<button class="button primary" data-action="seed">Load sample activity</button>`)}</td></tr>`}</tbody></table></div><div class="table-pagination"><span>${rows.length ? `${(state.tablePage - 1) * pageSize + 1}–${Math.min(state.tablePage * pageSize, rows.length)} of ${number(rows.length)} transactions` : "0 transactions"}${state.total > state.transactions.length ? ` · latest ${state.transactions.length} of ${number(state.total)} stored` : ""}</span><div class="pagination-buttons"><button class="icon-button" data-table-page="-1" aria-label="Previous page" ${state.tablePage === 1 ? "disabled" : ""}>${icon("left")}</button><span>${state.tablePage} / ${maxPage}</span><button class="icon-button" data-table-page="1" aria-label="Next page" ${state.tablePage === maxPage ? "disabled" : ""}>${icon("chevron")}</button></div></div></article>`;
 }
 function renderModelCard() {
   const loaded = state.meta?.runtime_model_loaded;
@@ -430,15 +465,19 @@ function renderPayments() {
     ? `<button class="button" data-action="payment-logout">${icon("plus")}Lock owner view</button>`
     : "";
   const login = !state.paymentOwner
-    ? `<form id="payment-owner-form" class="card padded form-grid"><label class="field full">Owner read token<input name="token" type="password" required autocomplete="current-password" aria-describedby="payment-token-help"></label><p class="field full" id="payment-token-help">Enter the server-side Test Mode read token from your local .env. The token is submitted once to establish an eight-hour HTTP-only owner session and is not saved in browser storage.</p><button class="button primary" type="submit">Unlock payment view</button></form>`
+    ? `<form id="payment-owner-form" class="card padded form-grid"><label class="field full">Owner read token<input name="token" type="password" required autocomplete="current-password" aria-describedby="payment-token-help"></label><p class="field full" id="payment-token-help">Enter the server-side Test Mode read token from your local .env. The token is submitted once to establish an eight-hour HTTP-only owner session and is not saved in browser storage.</p>${state.paymentError ? `<p class="field full" role="alert">${esc(state.paymentError)}</p>` : ""}<button class="button primary" type="submit">Unlock payment view</button></form>`
     : "";
   const list = state.paymentOwner
-    ? `<article class="card table-card"><div class="table-heading"><h2>Received Test Mode payments <span class="count-chip">${state.payments.length}</span></h2><button class="button" data-action="payments-refresh">${icon("refresh")}Refresh</button></div>${state.paymentError ? `<div class="assumption" role="status">${esc(state.paymentError)}</div>` : ""}<div class="table-scroll"><table><thead><tr><th>Payment / order</th><th>Status</th><th>Amount</th><th>Method</th><th>Last event / received</th><th>Deliveries</th></tr></thead><tbody>${state.payments.map((p) => `<tr><td><button class="txn-link" data-payment="${esc(p.payment_id)}">${esc(p.payment_id)}</button><span class="cell-secondary">${esc(p.order_id || "No order ID")}</span></td><td>${badge(label(p.payment_status), p.payment_status === "captured" ? "green" : p.payment_status === "failed" ? "red" : "amber")}</td><td>${number(p.amount_subunits)} ${esc(p.currency)} subunits</td><td>${esc(p.payment_method || "Unavailable")}</td><td>${esc(dateTime(p.latest_event_created_at))}<span class="cell-secondary">received ${esc(dateTime(p.latest_received_at))}</span></td><td>${number(p.delivery_attempt_count)} deliveries · ${number(p.event_count)} unique events</td></tr>`).join("") || `<tr><td colspan="6">${empty("No payment events received", "Configure a Razorpay Test Mode webhook to send signed events to this app.")}</td></tr>`}</tbody></table></div></article>`
+    ? `<article class="card table-card"><div class="table-heading"><h2>Received Test Mode payments <span class="count-chip">${state.payments.length}</span></h2><button class="button" data-action="payments-refresh">${icon("refresh")}Refresh</button></div>${state.paymentError ? `<div class="assumption" role="status">${esc(state.paymentError)}</div>` : ""}<div class="table-scroll"><table><thead><tr><th>Payment / order</th><th>Status</th><th>Amount</th><th>Method</th><th>Last event / received</th><th>Deliveries</th></tr></thead><tbody>${state.payments.map((p) => `<tr><td><button class="txn-link" data-payment="${esc(p.payment_id)}">${esc(p.payment_id)}</button><span class="cell-secondary">${esc(p.order_id || "No order ID")}</span></td><td>${badge(label(p.payment_status), p.payment_status === "captured" ? "green" : p.payment_status === "failed" ? "red" : "amber")}</td><td>${providerAmount(p.amount_subunits, p.currency)}<span class="cell-secondary">${number(p.amount_subunits)} exact subunits</span></td><td>${esc(p.payment_method || "Unavailable")}</td><td>${esc(dateTime(p.latest_event_created_at))}<span class="cell-secondary">received ${esc(dateTime(p.latest_received_at))}</span></td><td>${number(p.delivery_attempt_count)} deliveries · ${number(p.event_count)} unique events</td></tr>`).join("") || `<tr><td colspan="6">${empty("No payment events received", "Configure a Razorpay Test Mode webhook to send signed events to this app.")}</td></tr>`}</tbody></table></div></article>`
+    : "";
+  const receiptInbox = state.paymentOwner
+    ? `<article class="card table-card"><div class="table-heading"><h2>Receipt inbox <span class="count-chip">${state.paymentReceipts.length}</span></h2></div><p class="card-foot">Verified events that were ignored, stale, inconsistent, or otherwise not applied remain inspectable here.</p><div class="table-scroll"><table><thead><tr><th>Provider event</th><th>Payment</th><th>Outcome</th><th>Event time / received</th></tr></thead><tbody>${state.paymentReceipts.map((e) => `<tr><td>${esc(e.event_type)}<span class="cell-secondary">${esc(e.provider_event_id)}</span></td><td>${esc(e.payment_id)}</td><td>${badge(label(e.processing_outcome), e.processing_outcome === "inconsistent_payment_fields" || e.processing_outcome === "conflicting_duplicate_event" ? "red" : "amber")}</td><td>${esc(dateTime(e.event_created_at))}<span class="cell-secondary">received ${esc(dateTime(e.received_at))}</span></td></tr>`).join("") || `<tr><td colspan="4">No verified receipts in this view.</td></tr>`}</tbody></table></div></article>`
     : "";
   const selected = state.selectedPayment
     ? `<article class="card padded"><div class="card-head"><div><h2>Event timeline · ${esc(state.selectedPayment)}</h2><p>Receipt order may differ from provider event order. Only supported lifecycle events advance the snapshot.</p></div></div>${(state.paymentEvents[state.selectedPayment] || []).map((e) => `<div class="review-saved"><strong>${esc(e.event_type)}</strong> · ${badge(label(e.processing_outcome))}<br>Created ${esc(dateTime(e.event_created_at))} · received ${esc(dateTime(e.received_at))}<br>${number(e.amount_subunits)} ${esc(e.currency)} subunits · ${esc(e.payment_status)}<br>Event ID ${esc(e.provider_event_id)}</div>`).join("") || `<p>No event history loaded.</p>`}<p class="assumption">AML model scoring is unsupported for these processor payloads: sender/receiver account identity, bank location history and compatible historical features are absent. This view records payment lifecycle only.</p></article>`
     : "";
-  return heading("Payment events", "Razorpay Test Mode lifecycle intake · no payment action or AML probability", access) + `<div class="assumption">This owner-only view reads the isolated processor event store. Duplicate deliveries are counted separately; unknown events and inconsistent payment fields are recorded but do not advance the lifecycle snapshot. Amounts remain provider currency subunits.</div>${login}${list}${selected}`;
+  const walkthrough = `<article class="card padded prose"><div class="eyebrow">PUBLIC SYNTHETIC WALKTHROUGH</div><h2>Payment lifecycle example</h2><p>Illustrative fixture only; these are not received provider events.</p><div class="review-saved"><strong>payment.authorized</strong> · Authorized<br>Example payment · INR 129.99 (12999 subunits)</div><div class="review-saved"><strong>payment.captured</strong> · Captured<br>Same example payment · lifecycle advances to captured</div><p>Try the public demo without credentials in the synthetic transaction and investigation workspace. The actual Test Mode event store below remains owner-protected.</p></article>`;
+  return heading("Payment events", "Razorpay Test Mode lifecycle intake · no payment action or AML probability", access) + walkthrough + `<div class="assumption">The owner-only view reads the isolated processor event store. Duplicate deliveries are counted separately; unknown events and inconsistent payment fields are recorded but do not advance the lifecycle snapshot. Amounts show an approximate major-unit display and exact provider subunits.</div>${login}${list}${receiptInbox}${selected}`;
 }
 async function unlockPaymentView(event) {
   event.preventDefault();
@@ -459,11 +498,18 @@ async function unlockPaymentView(event) {
 
 async function loadPaymentList() {
   try {
-    const response = await api("/api/v1/payments?limit=500");
+    const [response, receiptResponse] = await Promise.all([
+      api("/api/v1/payments?limit=500"),
+      api("/api/v1/payments/events?limit=500"),
+    ]);
     state.payments = response.items;
+    state.paymentReceipts = receiptResponse.items.filter((event) => event.processing_outcome !== "processed");
     state.paymentError = "";
   } catch (error) {
-    state.paymentError = error.message;
+    state.paymentError = "Owner session expired or access was denied. Unlock the payment view again.";
+    state.paymentOwner = false;
+    state.payments = [];
+    state.paymentReceipts = [];
   }
   renderPage();
 }
@@ -474,7 +520,9 @@ async function openPayment(paymentId) {
     const response = await api(`/api/v1/payments/${encodeURIComponent(paymentId)}/events`);
     state.paymentEvents[paymentId] = response.items;
   } catch (error) {
-    state.paymentError = error.message;
+    state.paymentError = "Owner session expired or access was denied. Unlock the payment view again.";
+    state.paymentOwner = false;
+    state.payments = [];
   }
   renderPage();
 }
@@ -605,7 +653,7 @@ function navigate(page) {
   state.page = page;
   state.tablePage = 1;
   state.casePage = 1;
-  if (location.hash !== `#${page}`) history.replaceState(null, "", `#${page}`);
+  if (location.hash !== `#${page}`) history.replaceState(null, "", `${location.pathname}${location.search}#${page}`);
   renderPage();
   $("sidebar").classList.remove("visible");
   $("menu-toggle").setAttribute("aria-expanded", "false");
@@ -614,10 +662,11 @@ function navigate(page) {
 async function refresh({ initial = false, notify = false } = {}) {
   if (state.refreshing) return;
   state.refreshing = true;
+  state.lastAttempt = new Date();
   $("refresh").disabled = true;
   try {
     const results = await Promise.allSettled([
-      api("/api/v1/transactions?limit=500"),
+      api(`/api/v1/transactions?limit=500${state.query ? `&q=${encodeURIComponent(state.query)}` : ""}`),
       api("/api/v1/investigations?limit=500"),
       api("/api/v1/monitoring/metrics"),
       api("/api/v1/model/metadata"),
@@ -626,7 +675,14 @@ async function refresh({ initial = false, notify = false } = {}) {
     ]);
     const names = ["transactions", "investigations", "metrics", "model metadata", "simulation status", "drift"];
     const failures = results.flatMap((result, index) => result.status === "rejected" ? [`${names[index]}: ${result.reason.message}`] : []);
+    if (failures.length === results.length) {
+      throw new Error(`All workspace requests failed: ${failures.map((item) => item.split(":")[0]).join(", ")}`);
+    }
     const [tx, cases, metrics, meta, simulation, drift] = results.map((result) => result.status === "fulfilled" ? result.value : null);
+    const updatedAt = new Date();
+    results.forEach((result, index) => {
+      if (result.status === "fulfilled") state.panelUpdated[names[index]] = updatedAt;
+    });
     if (tx) {
       state.transactions = tx.items;
       state.total = tx.total ?? tx.count;
@@ -639,19 +695,23 @@ async function refresh({ initial = false, notify = false } = {}) {
     if (meta) state.meta = meta;
     if (simulation) state.simulation = simulation;
     if (drift) state.drift = drift;
-    state.lastUpdated = new Date();
+    state.lastUpdated = updatedAt;
     $("connection-banner").textContent = failures.length
       ? `Some panels could not refresh (${failures.join("; ")}). Showing the last available data for those panels.`
       : "";
     $("connection-banner").hidden = failures.length === 0;
     if (state.page === "policy") savePolicyDraft();
     renderPage();
-    $("last-updated").textContent =
-      `Updated ${state.lastUpdated.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} · ${state.transactions.length} recent transactions loaded`;
+    const time = (value) => value?.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) || "never";
+    const stale = failures.map((failure) => failure.split(":")[0]);
+    $("last-updated").textContent = failures.length
+      ? `Attempt ${time(state.lastAttempt)} · some data refreshed ${time(state.lastUpdated)} · stale: ${stale.join(", ")}`
+      : `Data refreshed ${time(state.lastUpdated)} · ${state.transactions.length} recent transactions loaded`;
     if (notify) toast(failures.length ? "Workspace refreshed with some panels using prior data." : "Workspace refreshed.");
   } catch (error) {
     $("connection-banner").textContent =
       `Could not refresh: ${error.message} ${state.lastUpdated ? "Showing the last successfully loaded data." : ""}`;
+    $("last-updated").textContent = `Attempt ${state.lastAttempt.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} · last successful refresh ${state.lastUpdated ? state.lastUpdated.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : "none"}`;
     $("connection-banner").hidden = false;
     if (initial) {
       $("page").innerHTML =
@@ -735,6 +795,11 @@ function drawerMetadata(tx) {
 async function openTransaction(transactionId, caseId = null) {
   const token = ++state.drawerRequest;
   state.drawerTab = "evidence";
+  const params = new URLSearchParams(location.search);
+  params.set("transaction", transactionId);
+  if (caseId) params.set("case", caseId);
+  else params.delete("case");
+  history.replaceState(null, "", `${location.pathname}?${params.toString()}${location.hash}`);
   state.drawer = null;
   $("drawer-title").textContent = transactionId;
   if (!$("investigation-drawer").open) $("investigation-drawer").showModal();
@@ -803,7 +868,7 @@ function renderDrawer() {
         `<button type="button" role="tab" id="tab-${v}" aria-controls="panel-${v}" aria-selected="${state.drawerTab === v}" tabindex="${state.drawerTab === v ? "0" : "-1"}" data-drawer-tab="${v}">${l}</button>`,
     )
     .join("")}</div>`;
-  const summary = `<div class="status-row" style="padding:12px 0"><span>Model probability</span>${r.model_risk_probability === null ? badge("Unavailable") : badge(`${(r.model_risk_probability * 100).toFixed(3)}%`, "green")}</div><div class="view-note">${r.evidence.length} evidence items · ${r.tool_calls} tool calls · ${r.latency_ms.toFixed(1)} ms reported workflow time<br>${esc(r.investigation_id)} · ${esc(dateTime(r.created_at))}</div>`;
+  const summary = `<div class="status-row" style="padding:12px 0"><span>Model probability · not a disposition</span>${r.model_risk_probability === null ? badge("Unavailable") : badge(`${(r.model_risk_probability * 100).toFixed(3)}%`, "neutral")}</div><div class="view-note">${r.evidence.length} evidence items · ${r.tool_calls} tool calls · ${r.latency_ms.toFixed(1)} ms reported workflow time<br>${esc(r.investigation_id)} · ${esc(dateTime(r.created_at))}</div>`;
   let content =
     state.drawerTab === "evidence"
       ? renderEvidence(r)
@@ -824,6 +889,14 @@ function renderEvidence(r) {
   const ai = r.narrative_summary
     ? `<div class="ai-summary"><h3>${icon("spark")} AI-selected evidence</h3>${r.narrative_summary.split("\n").map((line) => `<p>${esc(line)}</p>`).join("")}<div>${citations.map((id) => `<button class="source-id" data-evidence="${esc(id)}">${esc(id)}</button>`).join("")}</div><p>The model selects evidence IDs. RiskLens renders the statements directly from the verified case record.</p></div>`
     : "";
+  const assistantResult = state.assistantResponse?.investigation_id === r.investigation_id
+    ? state.assistantResponse.error
+      ? `<div class="ai-summary" role="alert">${esc(state.assistantResponse.error)}</div>`
+      : `<div class="ai-summary" role="status"><h3>${icon("spark")}${esc(label(state.assistantResponse.intent))}</h3>${state.assistantResponse.summary.split("\n").map((line) => `<p>${esc(line)}</p>`).join("")}<p>Exact statements rendered from this case record. ${numeric(state.assistantResponse.latency_ms).toFixed(0)} ms · ${state.assistantResponse.token_usage ?? "—"} provider tokens.</p></div>`
+    : state.assistantPending
+      ? `<div class="ai-summary" role="status">Selecting evidence for ${esc(label(state.assistantPending))}…</div>`
+      : "";
+  const assistant = `<section class="drawer-section"><h3>${icon("spark")}Investigation assistant</h3><p class="view-note">Ask the opt-in model to select case evidence for a specific analyst task. Calculations and final wording remain backend-owned.</p><div class="button-row"><button class="button small" data-assistant-intent="explain_concern">Explain concern</button><button class="button small" data-assistant-intent="challenge_alert">Challenge alert</button><button class="button small" data-assistant-intent="identify_missing_information">Identify missing information</button></div>${assistantResult}</section>`;
   const shap = r.contributions?.length
     ? `<section class="drawer-section"><h3>${icon("chart")}Local model attribution</h3>${r.contributions
         .map((c) => {
@@ -843,6 +916,7 @@ function renderEvidence(r) {
       : "";
   return (
     ai +
+    assistant +
     `<div class="recommendation"><h3>Recommendation · ${esc(label(r.recommended_action))}</h3><p>${esc(r.rationale)}</p></div><section class="drawer-section"><h3>${icon("layers")}Retrieved evidence</h3>${r.evidence
       .map(
         (e) =>
@@ -906,9 +980,9 @@ function renderReviewForm(r) {
     note: r.analyst_note || "",
   };
   return `<form id="review-form" class="review-form"><h3>Analyst disposition</h3>${r.review_decision ? `<div class="review-saved">${esc(label(r.review_decision))} · ${esc(dateTime(r.reviewed_at || r.created_at))}${r.analyst_note ? `<br>${esc(r.analyst_note)}` : ""}</div>` : ""}<div class="form-grid"><label class="field full">Decision<select name="decision">${[
-    ["escalated", "Escalate for investigation"],
-    ["dismissed", "Dismiss this case"],
-    ["accepted", "Accept the recommendation"],
+    ["escalated", "Escalated — additional investigation required"],
+    ["dismissed", "Alert dismissed — record explanation"],
+    ["accepted", "Alert supported — retain for review"],
   ]
     .map(
       ([v, l]) =>
@@ -916,7 +990,7 @@ function renderReviewForm(r) {
     )
     .join(
       "",
-    )}</select></label><label class="field full">Analyst note<textarea name="analyst_note" maxlength="1000" placeholder="Explain your decision and any follow-up needed…">${esc(draft.note)}</textarea><small>Your note and decision are saved together in the case history.</small></label></div><div class="button-row"><span class="view-note">${r.review_history?.length || 0} recorded reviews</span><button type="submit" class="button primary">${icon("check")}Save review</button></div></form>`;
+    )}</select></label><p class="field full view-note">This records an analyst disposition of the alert. It does not approve, block, or otherwise change a payment.</p><label class="field full">Analyst note<textarea name="analyst_note" maxlength="1000" placeholder="Explain your decision and any follow-up needed…">${esc(draft.note)}</textarea><small>Your note and decision are saved together in the case history.</small></label></div><div class="button-row"><span class="view-note">${r.review_history?.length || 0} recorded reviews</span><button type="submit" class="button primary">${icon("check")}Save review</button></div></form>`;
 }
 async function loadDrawerDetail() {
   const d = state.drawer;
@@ -957,6 +1031,8 @@ async function runInvestigation() {
   const d = state.drawer;
   if (!d) return;
   saveReviewDraft();
+  state.assistantResponse = null;
+  state.assistantPending = "";
   const token = state.drawerRequest;
   $("drawer-body").innerHTML =
     drawerMetadata(d.tx) +
@@ -980,6 +1056,26 @@ async function runInvestigation() {
     if (token !== state.drawerRequest) return;
     renderDrawer();
     toast(`Investigation failed: ${error.message}`, true);
+  }
+}
+async function askInvestigationAssistant(intent) {
+  const investigationId = state.drawer?.report?.investigation_id;
+  if (!investigationId) return;
+  state.assistantPending = intent;
+  state.assistantResponse = null;
+  renderDrawer();
+  try {
+    const result = await post(`/api/v1/investigations/${encodeURIComponent(investigationId)}/assistant`, { intent });
+    state.assistantResponse = { ...result, investigation_id: investigationId };
+  } catch (error) {
+    state.assistantResponse = {
+      investigation_id: investigationId,
+      intent,
+      error: error.message,
+    };
+  } finally {
+    state.assistantPending = "";
+    renderDrawer();
   }
 }
 async function saveReview(event) {
@@ -1128,14 +1224,42 @@ async function resetDemo() {
 }
 function filterRender() {
   state.tablePage = 1;
+  syncUrlState();
   renderPage();
+}
+function syncUrlState() {
+  const params = new URLSearchParams(location.search);
+  for (const [key, value, defaultValue] of [
+    ["q", state.query, ""], ["status", state.status, "all"],
+    ["band", state.modelBand, "all"], ["disposition", state.disposition, "all"],
+    ["currency", state.currency, "all"], ["payment", state.payment, "all"],
+  ]) {
+    if (value && value !== defaultValue) params.set(key, value);
+    else params.delete(key);
+  }
+  const search = params.size ? `?${params.toString()}` : "";
+  history.replaceState(null, "", `${location.pathname}${search}${location.hash}`);
+}
+async function searchTransactionsAcrossStore() {
+  const requestId = ++state.searchRequest;
+  try {
+    const result = await api(`/api/v1/transactions?limit=500&q=${encodeURIComponent(state.query)}`);
+    if (requestId !== state.searchRequest) return;
+    state.transactions = result.items;
+    state.total = result.total;
+    state.tablePage = 1;
+    syncUrlState();
+    renderPage();
+  } catch (error) {
+    if (requestId === state.searchRequest) toast(`Transaction search failed: ${error.message}`, true);
+  }
 }
 let inputDebounce;
 document.addEventListener("input", (event) => {
   if (event.target.id === "transaction-search") {
     state.query = event.target.value;
     clearTimeout(inputDebounce);
-    inputDebounce = setTimeout(filterRender, 180);
+    inputDebounce = setTimeout(searchTransactionsAcrossStore, 180);
   }
   if (event.target.id === "case-search") {
     state.caseQuery = event.target.value;
@@ -1192,6 +1316,10 @@ document.addEventListener("click", async (event) => {
   }
   if (target.dataset.case) {
     await openCase(target.dataset.case);
+    return;
+  }
+  if (target.dataset.assistantIntent) {
+    await askInvestigationAssistant(target.dataset.assistantIntent);
     return;
   }
   if (target.dataset.payment) {
@@ -1298,6 +1426,24 @@ document.addEventListener("click", async (event) => {
       if (target.isConnected) target.disabled = false;
     }
   }
+  if (action === "guided-investigation") {
+    target.disabled = true;
+    try {
+      const scenario = $("scenario-select")?.value || "burst";
+      await post(`/api/v1/simulation/reset?scenario=${encodeURIComponent(scenario)}&count=36`);
+      await refresh();
+      const newest = [...state.transactions]
+        .filter((transaction) => transaction.source === "simulator")
+        .sort((a, b) => b.timestamp.localeCompare(a.timestamp) || b.transaction_id.localeCompare(a.transaction_id))[0];
+      if (!newest) throw new Error("The selected scenario did not create a transaction.");
+      await openTransaction(newest.transaction_id);
+      if (state.drawer) await runInvestigation();
+    } catch (error) {
+      toast(`Guided investigation could not start: ${error.message}`, true);
+    } finally {
+      if (target.isConnected) target.disabled = false;
+    }
+  }
   if (action === "reset") requestReset();
   if (action === "stream") {
     target.disabled = true;
@@ -1336,6 +1482,11 @@ $("investigation-drawer").addEventListener("cancel", saveReviewDraft);
 $("investigation-drawer").addEventListener("close", () => {
   state.drawerRequest++;
   state.drawer = null;
+  const params = new URLSearchParams(location.search);
+  params.delete("transaction");
+  params.delete("case");
+  const search = params.size ? `?${params.toString()}` : "";
+  history.replaceState(null, "", `${location.pathname}${search}${location.hash}`);
 });
 $("investigation-drawer").addEventListener("click", (event) => {
   if (event.target === $("investigation-drawer")) {
@@ -1399,9 +1550,31 @@ window.addEventListener("pagehide", () => {
 });
 async function init() {
   hydrateIcons();
+  const params = new URLSearchParams(location.search);
+  state.query = params.get("q") || "";
+  state.status = params.get("status") || "all";
+  state.modelBand = params.get("band") || "all";
+  state.disposition = params.get("disposition") || "all";
+  state.currency = params.get("currency") || "all";
+  state.payment = params.get("payment") || "all";
   state.page = pageNames[location.hash.slice(1)]
     ? location.hash.slice(1)
     : "overview";
   await refresh({ initial: true });
+  const transactionId = params.get("transaction");
+  if (transactionId && state.meta) await openTransaction(transactionId, params.get("case"));
+  if (state.page === "payments") {
+    try {
+      const session = await api("/api/v1/payments/session");
+      state.paymentSessionChecked = true;
+      state.paymentOwner = session.authenticated;
+      if (session.authenticated) await loadPaymentList();
+      else renderPage();
+    } catch {
+      state.paymentOwner = false;
+      state.paymentSessionChecked = true;
+      renderPage();
+    }
+  }
 }
 init();

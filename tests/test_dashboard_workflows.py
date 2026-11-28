@@ -160,11 +160,11 @@ def test_razorpay_test_webhook_signature_dedup_and_out_of_order_events(tmp_path,
     app = main_module.create_app(tmp_path / "missing.joblib", tmp_path / "payments.sqlite3")
     client = TestClient(app)
 
-    def send(event_id, event_type, status, created_at, amount=12999):
+    def send(event_id, event_type, status, created_at, amount=12999, payment_id="pay_demo123"):
         body = json.dumps({
             "event": event_type, "created_at": created_at,
             "payload": {"payment": {"entity": {
-                "entity": "payment", "id": "pay_demo123", "order_id": "order_demo123",
+                "entity": "payment", "id": payment_id, "order_id": f"order_{payment_id}",
                 "amount": amount, "currency": "INR", "method": "card", "status": status,
                 "email": "must-not-be-stored@example.test", "contact": "+910000000000",
             }}},
@@ -184,11 +184,14 @@ def test_razorpay_test_webhook_signature_dedup_and_out_of_order_events(tmp_path,
     owner = client.post("/api/v1/payments/session", json={"token": "owner-read-token"})
     assert owner.status_code == 200
     assert "httponly" in owner.headers.get("set-cookie", "").lower()
+    assert client.get("/api/v1/payments/session").json()["authenticated"] is True
+    authorized = send("evt_authorize", "payment.authorized", "authorized", 100)
+    assert authorized.status_code == 202 and authorized.json()["accepted"] is True
     captured = send("evt_capture", "payment.captured", "captured", 200)
     assert captured.status_code == 202 and captured.json()["accepted"] is True
     duplicate = send("evt_capture", "payment.captured", "captured", 200)
     assert duplicate.status_code == 202 and duplicate.json()["duplicate"] is True
-    stale_authorization = send("evt_authorize", "payment.authorized", "authorized", 100)
+    stale_authorization = send("evt_authorize_stale", "payment.authorized", "authorized", 150)
     assert stale_authorization.status_code == 202
     unsupported = send("evt_unknown", "payment.not_a_supported_event", "captured", 201)
     assert unsupported.status_code == 202
@@ -205,12 +208,37 @@ def test_razorpay_test_webhook_signature_dedup_and_out_of_order_events(tmp_path,
     assert payment["payment_status"] == "captured"
     assert payment["amount_subunits"] == 12999
     assert payment["currency"] == "INR"
-    assert payment["event_count"] == 2
-    assert payment["delivery_attempt_count"] == 5
+    assert payment["event_count"] == 3
+    assert payment["delivery_attempt_count"] == 6
     assert "email" not in payment and "contact" not in payment
     timeline = client.get("/api/v1/payments/pay_demo123/events", headers={
         "authorization": "Bearer owner-read-token",
     }).json()
-    assert timeline["count"] == 4
+    assert timeline["count"] == 5
     assert "ignored_unsupported_event" in {item["processing_outcome"] for item in timeline["items"]}
     assert "inconsistent_payment_fields" in {item["processing_outcome"] for item in timeline["items"]}
+    inbox = client.get("/api/v1/payments/events?limit=20").json()
+    assert any(item["processing_outcome"] == "stale_event_ignored" for item in inbox["items"])
+
+    # A repeated provider ID with different signed content is not an ordinary retry.
+    conflicting_retry = send("evt_capture", "payment.captured", "captured", 200, amount=14000)
+    assert conflicting_retry.status_code == 202
+    assert conflicting_retry.json()["processing"] == "conflicting_duplicate_event"
+    inbox = client.get("/api/v1/payments/events?limit=20").json()
+    assert any(item["processing_outcome"] == "conflicting_duplicate_event" for item in inbox["items"])
+    listing = client.get("/api/v1/payments", headers={"authorization": "Bearer owner-read-token"}).json()
+    assert listing["items"][0]["payment_status"] == "captured"
+    assert listing["items"][0]["amount_subunits"] == 12999
+    assert listing["items"][0]["delivery_attempt_count"] == 7
+
+    # Explicit transition policy: a later authorization may recover a failed attempt.
+    assert send("evt_late_fail", "payment.failed", "failed", 500, payment_id="pay_late").status_code == 202
+    assert send("evt_late_auth", "payment.authorized", "authorized", 501, payment_id="pay_late").status_code == 202
+    assert send("evt_regressive_fail", "payment.failed", "failed", 502, payment_id="pay_late").status_code == 202
+    # At equal event time, the status rank wins independently of receipt order.
+    assert send("evt_same_auth", "payment.authorized", "authorized", 600, payment_id="pay_same").status_code == 202
+    assert send("evt_same_fail", "payment.failed", "failed", 600, payment_id="pay_same").status_code == 202
+    listing = client.get("/api/v1/payments", headers={"authorization": "Bearer owner-read-token"}).json()
+    by_id = {item["payment_id"]: item for item in listing["items"]}
+    assert by_id["pay_late"]["payment_status"] == "authorized"
+    assert by_id["pay_same"]["payment_status"] == "authorized"

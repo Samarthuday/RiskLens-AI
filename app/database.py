@@ -153,12 +153,16 @@ class Store:
                     payment_status TEXT NOT NULL,
                     latest_event_created_at TEXT NOT NULL,
                     latest_received_at TEXT NOT NULL,
+                    latest_provider_event_id TEXT NOT NULL DEFAULT '',
                     event_count INTEGER NOT NULL
                 );
         """)
         event_columns = {row[1] for row in db.execute("PRAGMA table_info(razorpay_events)")}
         if "processing_outcome" not in event_columns:
             db.execute("ALTER TABLE razorpay_events ADD COLUMN processing_outcome TEXT NOT NULL DEFAULT 'pending'")
+        payment_columns = {row[1] for row in db.execute("PRAGMA table_info(razorpay_payments)")}
+        if "latest_provider_event_id" not in payment_columns:
+            db.execute("ALTER TABLE razorpay_payments ADD COLUMN latest_provider_event_id TEXT NOT NULL DEFAULT ''")
 
     @staticmethod
     def _iso(value: datetime | None = None) -> str:
@@ -198,6 +202,30 @@ class Store:
                 ORDER BY t.timestamp DESC, t.transaction_id DESC LIMIT ?
             """, (limit,)).fetchall()
         return [dict(row) for row in rows]
+
+    def search_transactions(self, limit: int = 100, offset: int = 0,
+                            query: str | None = None) -> tuple[list[dict[str, Any]], int]:
+        """Search the full transaction store before paging; unlike the dashboard cache, this can find older records."""
+        where = ""
+        params: tuple[Any, ...] = ()
+        if query and query.strip():
+            pattern = f"%{query.strip()}%"
+            where = " WHERE t.transaction_id LIKE ? OR t.sender_id LIKE ? OR t.receiver_id LIKE ? OR t.payment_type LIKE ?"
+            params = (pattern, pattern, pattern, pattern)
+        with self.connect() as db:
+            total = db.execute("SELECT COUNT(*) FROM transactions t" + where, params).fetchone()[0]
+            rows = db.execute("""
+                SELECT t.*, p.probability AS model_probability, p.model_version AS scored_model_version,
+                       p.created_at AS scored_at, i.investigation_id,
+                       json_extract(i.report_json, '$.status') AS case_status,
+                       json_extract(i.report_json, '$.review_decision') AS review_decision,
+                       p.probability AS latest_probability
+                FROM transactions t
+                LEFT JOIN predictions p ON p.prediction_id=(SELECT prediction_id FROM predictions WHERE transaction_id=t.transaction_id ORDER BY prediction_id DESC LIMIT 1)
+                LEFT JOIN investigations i ON i.investigation_id=(SELECT investigation_id FROM investigations WHERE transaction_id=t.transaction_id ORDER BY created_at DESC, investigation_id DESC LIMIT 1)
+            """ + where + " ORDER BY t.timestamp DESC,t.transaction_id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset)).fetchall()
+        return [dict(row) for row in rows], total
 
     def transaction_history(self, transaction: dict[str, Any], limit: int) -> tuple[list[dict[str, Any]], int]:
         """Return bounded, strictly earlier activity for either party."""
@@ -315,17 +343,22 @@ class Store:
             previous = db.execute("SELECT * FROM razorpay_events WHERE provider_event_id=?",
                                   (event["provider_event_id"],)).fetchone()
             if previous:
+                duplicate_outcome = (
+                    "duplicate_delivery" if previous["payload_sha256"] == event["payload_sha256"]
+                    else "conflicting_duplicate_event"
+                )
                 db.execute("INSERT INTO razorpay_deliveries (provider_event_id,received_at,payload_sha256,outcome) VALUES (?,?,?,?)",
-                           (event["provider_event_id"], event["received_at"], event["payload_sha256"], "duplicate_delivery"))
+                           (event["provider_event_id"], event["received_at"], event["payload_sha256"], duplicate_outcome))
                 snapshot = db.execute("SELECT * FROM razorpay_payments WHERE payment_id=?",
                                       (event["payment_id"],)).fetchone()
-                return False, ({**dict(snapshot), "_processing_outcome": "duplicate_delivery"}
-                               if snapshot else {"payment_id": event["payment_id"], "_processing_outcome": "duplicate_delivery"})
+                return False, ({**dict(snapshot), "_processing_outcome": duplicate_outcome}
+                               if snapshot else {"payment_id": event["payment_id"], "_processing_outcome": duplicate_outcome})
             existing = db.execute("SELECT * FROM razorpay_payments WHERE payment_id=?",
                                   (event["payment_id"],)).fetchone()
             outcome = event.get("processing_outcome", "pending")
             if existing and (existing["amount_subunits"] != event["amount_subunits"]
                              or existing["currency"] != event["currency"]
+                             or (existing["payment_method"] and event["payment_method"] and existing["payment_method"] != event["payment_method"])
                              or (existing["order_id"] and event["order_id"] and existing["order_id"] != event["order_id"])):
                 outcome = "inconsistent_payment_fields"
             db.execute("""INSERT INTO razorpay_events
@@ -343,24 +376,37 @@ class Store:
                 incoming_time = datetime.fromisoformat(event_created_at)
                 current_status = existing["payment_status"]
                 incoming_status = event["payment_status"]
-                current_rank = {"created": 0, "attempted": 0, "failed": 1, "authorized": 2, "captured": 3}.get(current_status, 0)
-                incoming_rank = {"created": 0, "attempted": 0, "failed": 1, "authorized": 2, "captured": 3}.get(incoming_status, 0)
+                current_rank = {"created": 0, "attempted": 1, "failed": 2, "authorized": 3, "captured": 4}.get(current_status, 0)
+                incoming_rank = {"created": 0, "attempted": 1, "failed": 2, "authorized": 3, "captured": 4}.get(incoming_status, 0)
                 is_captured_terminal = current_status == "captured" and incoming_status != "captured"
-                should_advance = not is_captured_terminal and (incoming_time > current_time or (incoming_time == current_time and incoming_rank >= current_rank))
+                current_event_id = existing["latest_provider_event_id"] or ""
+                should_advance = not is_captured_terminal and (
+                    (incoming_time > current_time and incoming_rank >= current_rank)
+                    or (incoming_time == current_time and (
+                        incoming_rank > current_rank
+                        or (incoming_rank == current_rank and event["provider_event_id"] > current_event_id)
+                    ))
+                )
             if should_advance:
-                db.execute("""INSERT INTO razorpay_payments VALUES (?,?,?,?,?,?,?,?,1)""", (
-                    event["payment_id"], event["order_id"], event["amount_subunits"], event["currency"],
-                    event["payment_method"], event["payment_status"], event_created_at, event["received_at"],
-                ))
+                if existing is None:
+                    db.execute("""INSERT INTO razorpay_payments
+                        (payment_id,order_id,amount_subunits,currency,payment_method,payment_status,
+                         latest_event_created_at,latest_received_at,latest_provider_event_id,event_count)
+                        VALUES (?,?,?,?,?,?,?,?,?,1)""", (
+                        event["payment_id"], event["order_id"], event["amount_subunits"], event["currency"],
+                        event["payment_method"], event["payment_status"], event_created_at,
+                        event["received_at"], event["provider_event_id"],
+                    ))
+                else:
+                    db.execute("""UPDATE razorpay_payments SET order_id=?,payment_method=?,payment_status=?,
+                        latest_event_created_at=?,latest_received_at=?,latest_provider_event_id=?,event_count=event_count+1
+                        WHERE payment_id=?""", (
+                        event["order_id"], event["payment_method"], event["payment_status"], event_created_at,
+                        event["received_at"], event["provider_event_id"], event["payment_id"],
+                    ))
             elif existing and should_process:
                 db.execute("UPDATE razorpay_payments SET event_count=event_count+1 WHERE payment_id=?",
                            (event["payment_id"],))
-                if should_advance:
-                    db.execute("""UPDATE razorpay_payments SET order_id=?,amount_subunits=?,currency=?,payment_method=?,
-                        payment_status=?,latest_event_created_at=?,latest_received_at=? WHERE payment_id=?""", (
-                        event["order_id"], event["amount_subunits"], event["currency"], event["payment_method"],
-                        event["payment_status"], event_created_at, event["received_at"], event["payment_id"],
-                    ))
             snapshot = db.execute("SELECT * FROM razorpay_payments WHERE payment_id=?",
                                   (event["payment_id"],)).fetchone()
             final_outcome = outcome if outcome != "pending" else ("processed" if should_advance else "stale_event_ignored")
@@ -395,11 +441,36 @@ class Store:
                               (*params, limit)).fetchall()
         return [dict(row) for row in rows], total
 
-    def list_razorpay_events(self, payment_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    def list_razorpay_events(self, payment_id: str | None = None, limit: int = 100,
+                             outcome: str | None = None) -> list[dict[str, Any]]:
+        predicates, params = [], []
+        if payment_id:
+            predicates.append("payment_id=?")
+            params.append(payment_id)
+        if outcome:
+            predicates.append("processing_outcome=?")
+            params.append(outcome)
+        where = " WHERE " + " AND ".join(predicates) if predicates else ""
         with self.connect() as db:
             rows = db.execute("""SELECT provider_event_id,event_type,payment_id,order_id,amount_subunits,currency,
-                payment_method,payment_status,event_created_at,received_at,processing_outcome FROM razorpay_events WHERE payment_id=?
-                ORDER BY event_created_at DESC, provider_event_id DESC LIMIT ?""", (payment_id, limit)).fetchall()
+                payment_method,payment_status,event_created_at,received_at,processing_outcome FROM razorpay_events"""
+                + where + " ORDER BY event_created_at DESC, provider_event_id DESC LIMIT ?", (*params, limit)).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_razorpay_event_receipts(self, limit: int = 100,
+                                     outcome: str | None = None) -> list[dict[str, Any]]:
+        predicates = ["d.outcome != 'processed'"]
+        params: list[Any] = []
+        if outcome:
+            predicates.append("d.outcome=?")
+            params.append(outcome)
+        with self.connect() as db:
+            rows = db.execute("""SELECT d.delivery_id,d.provider_event_id,e.event_type,e.payment_id,e.order_id,
+                e.amount_subunits,e.currency,e.payment_method,e.payment_status,e.event_created_at,
+                d.received_at,d.outcome AS processing_outcome
+                FROM razorpay_deliveries d LEFT JOIN razorpay_events e ON e.provider_event_id=d.provider_event_id
+                WHERE """ + " AND ".join(predicates)
+                + " ORDER BY d.delivery_id DESC LIMIT ?", (*params, limit)).fetchall()
         return [dict(row) for row in rows]
 
     def monitoring_summary(self) -> dict[str, Any]:
