@@ -674,7 +674,7 @@ function navigate(page) {
 function transactionRequestUrl(queuePage = state.page === "transactions") {
   const params = new URLSearchParams({
     limit: String(queuePage ? 12 : 500),
-    offset: String(queuePage ? (state.tablePage - 1) * 12 : 0),
+    offset: String(queuePage ? RiskLensQueuePagination.queuePageOffset(state.tablePage, 12) : 0),
     q: state.query,
     status: state.status,
     model_band: state.modelBand,
@@ -1267,16 +1267,20 @@ function syncUrlState() {
     ["band", state.modelBand, "all"], ["disposition", state.disposition, "all"],
     ["currency", state.currency, "all"], ["payment", state.payment, "all"],
     ["sort", state.sort, "timestamp"], ["direction", state.direction < 0 ? "desc" : "asc", "desc"],
-    ["page", String(state.tablePage), "1"],
   ]) {
     if (value && value !== defaultValue) params.set(key, value);
     else params.delete(key);
   }
+  params.set("page", String(state.tablePage));
   const search = params.size ? `?${params.toString()}` : "";
   history.replaceState(null, "", `${location.pathname}${search}${location.hash}`);
 }
 async function searchTransactionsAcrossStore() {
-  if (state.page === "transactions") return loadQueuePage();
+  if (state.page === "transactions") {
+    RiskLensQueuePagination.resetQueueSearchPage(state);
+    syncUrlState();
+    return loadQueuePage();
+  }
   const requestId = ++state.searchRequest;
   try {
     const result = await api(transactionRequestUrl(false));
@@ -1294,8 +1298,15 @@ async function searchTransactionsAcrossStore() {
 async function loadQueuePage() {
   const requestId = ++state.searchRequest;
   try {
-    const result = await api(transactionRequestUrl(true));
+    let result = await api(transactionRequestUrl(true));
     if (requestId !== state.searchRequest) return;
+    const lastPage = RiskLensQueuePagination.clampQueuePage(state.tablePage, result.total, 12);
+    if (lastPage !== state.tablePage) {
+      state.tablePage = lastPage;
+      syncUrlState();
+      result = await api(transactionRequestUrl(true));
+      if (requestId !== state.searchRequest) return;
+    }
     state.transactions = result.items;
     state.total = result.total;
     state.transactionFacets = result.facets || state.transactionFacets;
@@ -1309,6 +1320,10 @@ let inputDebounce;
 document.addEventListener("input", (event) => {
   if (event.target.id === "transaction-search") {
     state.query = event.target.value;
+    if (state.page === "transactions") {
+      RiskLensQueuePagination.resetQueueSearchPage(state);
+      syncUrlState();
+    }
     clearTimeout(inputDebounce);
     inputDebounce = setTimeout(searchTransactionsAcrossStore, 180);
   }
