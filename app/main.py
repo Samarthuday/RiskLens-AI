@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import secrets
+import threading
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timezone
@@ -12,8 +13,10 @@ from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -26,9 +29,9 @@ from app.payments import WebhookError, normalize_payment_event, verify_signature
 from app.policy import PolicyCosts, simulate_policy
 from app.schemas import (
     InvestigationRequest,
+    ManualTransactionCreate,
     PolicySimulationRequest,
     ReviewRequest,
-    TransactionCreate,
     TransactionScoreRequest,
 )
 from app.simulator import SimulatorPool
@@ -111,10 +114,13 @@ class RequestBodyLimitMiddleware:
 class SessionStoreMiddleware:
     """Select an isolated SQLite store using the signed, HTTP-only session cookie."""
 
-    def __init__(self, app, store: Store, max_sessions: int = 500):
+    def __init__(self, app, store: Store, simulator: SimulatorPool, max_sessions: int = 500):
         self.app = app
         self.store = store
+        self.simulator = simulator
         self.max_sessions = max_sessions
+        self._active: dict[str, int] = {}
+        self._active_lock = threading.RLock()
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -124,10 +130,25 @@ class SessionStoreMiddleware:
         if session is None:
             raise RuntimeError("SessionMiddleware must wrap SessionStoreMiddleware.")
         session_id = session.get("risklens_session_id")
-        if not isinstance(session_id, str) or len(session_id) < 32:
+        is_new_session = not isinstance(session_id, str) or len(session_id) < 32
+        if is_new_session:
             session_id = secrets.token_urlsafe(32)
             session["risklens_session_id"] = session_id
-            self.store.prune_expired_sessions(max_sessions=self.max_sessions, preserve_session_id=session_id)
+        with self._active_lock:
+            self._active[session_id] = self._active.get(session_id, 0) + 1
+        try:
+            removed = self.store.prune_expired_sessions(
+                max_sessions=self.max_sessions,
+                preserve_session_id=session_id if is_new_session else None,
+                protected_session_ids=set(self._active),
+            )
+            self.simulator.remove_sessions(removed)
+        except Exception:
+            with self._active_lock:
+                self._active[session_id] -= 1
+                if self._active[session_id] <= 0:
+                    self._active.pop(session_id, None)
+            raise
         token = ACTIVE_SESSION_ID.set(session_id)
         try:
             await self.app(scope, receive, send)
@@ -136,6 +157,10 @@ class SessionStoreMiddleware:
                 os.utime(path, None)
         finally:
             ACTIVE_SESSION_ID.reset(token)
+            with self._active_lock:
+                self._active[session_id] -= 1
+                if self._active[session_id] <= 0:
+                    self._active.pop(session_id, None)
 
 
 class RequestMetricsMiddleware:
@@ -177,6 +202,20 @@ def _public_transaction(row: dict) -> dict:
     return result
 
 
+def _payment_owner_authorized(request: Request, settings) -> bool:
+    expected = settings.razorpay_test_read_token
+    authorization = request.headers.get("authorization", "")
+    if expected and hmac.compare_digest(authorization, f"Bearer {expected}"):
+        return True
+    cookie = request.cookies.get("risklens_payment_owner", "")
+    if not cookie:
+        return False
+    try:
+        return URLSafeTimedSerializer(settings.session_secret, salt="risklens-payment-owner").loads(cookie, max_age=8 * 60 * 60) == {"owner": True}
+    except (BadSignature, SignatureExpired):
+        return False
+
+
 def create_app(model_path: Path | None = None, database_path: Path | None = None, *, session_isolation: bool = False) -> FastAPI:
     settings = get_settings()
     resolved_model_path = model_path or settings.model_path
@@ -196,13 +235,22 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
     app.state.model = artifact
     app.state.model_error = model_error
     app.state.model_sha256 = checksum
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(_request: Request, error: RequestValidationError):
+        # Invalid JSON numbers such as NaN/Infinity must still produce a serializable 422.
+        details = [{key: item[key] for key in ("type", "loc", "msg") if key in item}
+                   for item in error.errors()]
+        return JSONResponse(status_code=422, content={"detail": details})
+
     app.add_middleware(RequestGuard, limit_per_minute=settings.rate_limit_per_minute)
     app.add_middleware(RequestBodyLimitMiddleware, max_bytes=1_000_000)
     app.add_middleware(RequestMetricsMiddleware, store=store)
     if session_isolation:
-        store.prune_expired_sessions(max_sessions=settings.max_demo_sessions)
+        removed = store.prune_expired_sessions(max_sessions=settings.max_demo_sessions)
+        simulator.remove_sessions(removed)
         # Middleware wraps in reverse registration order: sessions must be outermost.
-        app.add_middleware(SessionStoreMiddleware, store=store, max_sessions=settings.max_demo_sessions)
+        app.add_middleware(SessionStoreMiddleware, store=store, simulator=simulator, max_sessions=settings.max_demo_sessions)
         app.add_middleware(SessionMiddleware, secret_key=settings.session_secret, max_age=7 * 24 * 60 * 60,
                            same_site="lax", https_only=settings.session_cookie_secure,
                            session_cookie="risklens_session")
@@ -217,7 +265,19 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
     @app.get("/ready")
     @app.get("/api/v1/ready")
     async def ready():
-        return {"ready": True, "model_loaded": artifact is not None, "database": "available"}
+        try:
+            with store.connect() as db:
+                db.execute("SAVEPOINT risklens_readiness_probe")
+                db.execute("CREATE TABLE IF NOT EXISTS _risklens_readiness_probe (probe_id INTEGER)")
+                db.execute("ROLLBACK TO risklens_readiness_probe")
+                db.execute("RELEASE risklens_readiness_probe")
+        except Exception as error:
+            return JSONResponse({"ready": False, "status": "not_ready", "database": "unavailable",
+                                 "workflow": "unavailable", "model": "available" if artifact else "unavailable",
+                                 "detail": f"Storage probe failed: {type(error).__name__}"}, status_code=503)
+        return {"ready": True, "status": "ready", "database": "available",
+                "workflow": "evidence_only" if artifact is None else "model_backed",
+                "model": "available" if artifact else "optional_unavailable"}
 
     @app.get("/api/v1/model/metadata")
     async def model_metadata():
@@ -234,7 +294,7 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         }
 
     @app.post("/api/v1/transactions", status_code=201)
-    async def create_transaction(payload: TransactionCreate):
+    async def create_transaction(payload: ManualTransactionCreate):
         record = payload.model_dump(mode="json")
         # Provenance is assigned by trusted internal simulator code, never by API callers.
         record["source"] = "manual"
@@ -291,7 +351,8 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         with store.base_scope():
             inserted, snapshot = store.accept_razorpay_event(event)
         return {"accepted": inserted, "duplicate": not inserted,
-                "payment_id": snapshot.get("payment_id"), "processing": "durably_received"}
+                "payment_id": snapshot.get("payment_id"),
+                "processing": snapshot.get("_processing_outcome", "durably_received")}
 
     @app.get("/api/v1/payments")
     async def razorpay_payments(
@@ -302,9 +363,7 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         method: str | None = Query(None, max_length=32),
         q: str | None = Query(None, max_length=128),
     ):
-        expected = settings.razorpay_test_read_token
-        authorization = request.headers.get("authorization", "")
-        if not expected or not hmac.compare_digest(authorization, f"Bearer {expected}"):
+        if not _payment_owner_authorized(request, settings):
             raise HTTPException(403, "Payment event records require the owner read token.")
         with store.base_scope():
             items, total = store.list_razorpay_payments(limit, status, currency, method, q)
@@ -313,15 +372,37 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
 
     @app.get("/api/v1/payments/{payment_id}/events")
     async def razorpay_payment_events(payment_id: str, request: Request, limit: int = Query(100, ge=1, le=500)):
-        expected = settings.razorpay_test_read_token
-        authorization = request.headers.get("authorization", "")
-        if not expected or not hmac.compare_digest(authorization, f"Bearer {expected}"):
+        if not _payment_owner_authorized(request, settings):
             raise HTTPException(403, "Payment event records require the owner read token.")
         with store.base_scope():
             items = store.list_razorpay_events(payment_id, limit)
         if not items:
             raise HTTPException(404, "payment event history not found")
         return {"payment_id": payment_id, "items": items, "count": len(items)}
+
+    @app.post("/api/v1/payments/session")
+    async def payment_owner_session(request: Request):
+        if settings.razorpay_mode != "test" or not settings.razorpay_test_read_token:
+            raise HTTPException(503, "Owner payment view is not configured for Test Mode.")
+        try:
+            body = await request.json()
+        except Exception as error:
+            raise HTTPException(422, "Request body must contain a token.") from error
+        token = body.get("token") if isinstance(body, dict) else None
+        if not isinstance(token, str) or not hmac.compare_digest(token, settings.razorpay_test_read_token):
+            raise HTTPException(403, "Owner read token is invalid.")
+        signed = URLSafeTimedSerializer(settings.session_secret, salt="risklens-payment-owner").dumps({"owner": True})
+        response = JSONResponse({"authenticated": True, "expires_in_seconds": 8 * 60 * 60})
+        response.set_cookie("risklens_payment_owner", signed, max_age=8 * 60 * 60, httponly=True,
+                            secure=settings.session_cookie_secure, samesite="strict", path="/api/v1/payments")
+        return response
+
+    @app.delete("/api/v1/payments/session")
+    async def payment_owner_session_logout():
+        response = JSONResponse({"authenticated": False})
+        response.delete_cookie("risklens_payment_owner", path="/api/v1/payments", httponly=True,
+                               secure=settings.session_cookie_secure, samesite="strict")
+        return response
 
     @app.post("/api/v1/risk/score")
     async def score_transaction(payload: TransactionScoreRequest):
@@ -351,6 +432,9 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
             return await asyncio.to_thread(investigate, store, row, artifact, payload)
         except Exception as error:
             store.audit(None, row["transaction_id"], "investigation_failed", {"error_type": type(error).__name__})
+            store.audit(None, row["transaction_id"], "workflow_failed", {
+                "stage": "investigation", "error_category": type(error).__name__,
+            })
             raise
 
     @app.get("/api/v1/risk/explanation/{transaction_id}")
@@ -378,7 +462,9 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
     @app.get("/api/v1/investigations")
     async def list_investigations(limit: int = Query(100, ge=1, le=500), transaction_id: str | None = None):
         items = store.list_investigations(limit, transaction_id=transaction_id)
-        return {"items": items, "count": len(items)}
+        total = store.count_investigations(transaction_id=transaction_id)
+        return {"items": items, "count": len(items), "total": total,
+                "scope": "newest investigations by creation time; client search and filters apply only to this returned page"}
 
     @app.get("/api/v1/investigations/{investigation_id}/trace")
     async def investigation_trace(investigation_id: str):
@@ -405,13 +491,21 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
 
     @app.get("/api/v1/monitoring/drift")
     async def monitoring_drift():
-        with store.connect() as db:
-            observed = [row[0] for row in db.execute("SELECT probability FROM predictions ORDER BY created_at DESC LIMIT 1000")]
         if artifact is None or not artifact.get("validation_probability_quantiles"):
             return {"status": "unavailable", "detail": "Compatible model validation quantiles are required for drift comparison."}
+        with store.connect() as db:
+            prediction_calls = db.execute("SELECT COUNT(*) FROM predictions WHERE model_version=?", (artifact["model_version"],)).fetchone()[0]
+            observed = db.execute("""SELECT p.probability FROM predictions p
+                WHERE p.model_version=? AND p.prediction_id=(
+                    SELECT MAX(p2.prediction_id) FROM predictions p2
+                    WHERE p2.transaction_id=p.transaction_id AND p2.model_version=p.model_version
+                ) ORDER BY p.created_at DESC LIMIT 1000""", (artifact["model_version"],)).fetchall()
+        observed = [row[0] for row in observed]
         baseline = np.asarray(artifact["validation_probability_quantiles"], dtype=float)
         if len(observed) < 20:
-            return {"status": "insufficient_sample", "observations": len(observed), "minimum_observations": 20, "baseline_source": "artifact validation probability quantiles"}
+            return {"status": "insufficient_sample", "observations": len(observed), "prediction_calls": prediction_calls,
+                    "model_version": artifact["model_version"], "minimum_observations": 20,
+                    "baseline_source": "artifact validation probability quantiles"}
         observed = np.asarray(observed)
         edges = np.unique(np.quantile(baseline, np.linspace(0, 1, 11)))
         if len(edges) < 3:
@@ -423,7 +517,8 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         actual = np.maximum(current_hist / current_hist.sum(), 1e-6)
         psi = float(np.sum((actual - expected) * np.log(actual / expected)))
         return {"status": "measured", "population_stability_index": psi, "alert_threshold": 0.2,
-                "drift_alert": psi >= 0.2, "observations": len(observed),
+                "drift_alert": psi >= 0.2, "observations": len(observed), "prediction_calls": prediction_calls,
+                "model_version": artifact["model_version"], "feature_schema_version": FEATURE_SCHEMA_VERSION,
                 "baseline_source": "artifact validation probability quantiles",
                 "interpretation": "Score-distribution shift only; does not establish model performance degradation."}
 

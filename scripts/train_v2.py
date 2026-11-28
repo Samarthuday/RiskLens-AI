@@ -109,7 +109,28 @@ def metrics(y: np.ndarray, p: np.ndarray, threshold: float, alert_rate: float) -
         "threshold_recall": tp / (tp + fn) if tp + fn else 0.0,
         "alert_budget": alert_rate, "top_budget_alert_count": int(top_alerts.sum()),
         "recall_at_alert_budget": top_tp / int(y.sum()) if y.sum() else None,
+        "threshold_tie_note": "Threshold ties are included; realized threshold alert rate can exceed top-K capacity. Top-K resolves ties using stable row order.",
     }
+
+
+def calibration_summary(labels: np.ndarray, probabilities: np.ndarray, bins: int = 10) -> dict:
+    """Equal-frequency reliability table; descriptive only, not used to tune the model."""
+    labels = np.asarray(labels, dtype=int)
+    probabilities = np.asarray(probabilities, dtype=float)
+    edges = np.unique(np.quantile(probabilities, np.linspace(0, 1, bins + 1)))
+    if len(edges) < 2:
+        edges = np.array([0.0, 1.0])
+    indices = np.minimum(np.searchsorted(edges[1:-1], probabilities, side="right"), len(edges) - 2)
+    rows = []
+    for index in range(len(edges) - 1):
+        mask = indices == index
+        if mask.any():
+            rows.append({"sample_count": int(mask.sum()), "positive_count": int(labels[mask].sum()),
+                         "mean_predicted_probability": float(probabilities[mask].mean()),
+                         "observed_positive_rate": float(labels[mask].mean())})
+    return {"method": "equal-frequency reliability table", "requested_bins": bins,
+            "actual_bins": len(rows), "bins": rows,
+            "limitation": "Descriptive held-out calibration summary, not evidence of population-wide calibration."}
 
 
 def block_bootstrap_ci(frame: pd.DataFrame, probabilities: np.ndarray, rate: float, seed: int, repeats: int = 100) -> dict:
@@ -117,9 +138,17 @@ def block_bootstrap_ci(frame: pd.DataFrame, probabilities: np.ndarray, rate: flo
     weeks = pd.to_datetime(frame.timestamp, utc=True).dt.tz_localize(None).dt.to_period("W").astype(str).to_numpy()
     unique_weeks = np.unique(weeks)
     buckets = [np.flatnonzero(weeks == week) for week in unique_weeks]
+    y = frame[TARGET].to_numpy(dtype=int)
+    span_days = int((pd.to_datetime(frame.timestamp, utc=True).max() - pd.to_datetime(frame.timestamp, utc=True).min()).total_seconds() // 86400)
+    base = {"method": "calendar-week block bootstrap", "block_definition": "UTC calendar week",
+            "distinct_block_count": int(len(unique_weeks)), "effective_time_span_days": span_days,
+            "positive_count": int(y.sum()), "repeats_requested": repeats,
+            "successful_pr_auc_draws": 0, "successful_recall_draws": 0}
+    if len(unique_weeks) < 2:
+        return {**base, "status": "insufficient_blocks", "pr_auc": None, "recall_at_alert_budget": None,
+                "limitation": "At least two independent calendar-week blocks are required; no interval is estimated."}
     rng = np.random.default_rng(seed)
     pr_values, recall_values = [], []
-    y = frame[TARGET].to_numpy(dtype=int)
     for _ in range(repeats):
         selected = rng.integers(0, len(buckets), size=len(buckets))
         indices = np.concatenate([buckets[i] for i in selected])
@@ -134,8 +163,15 @@ def block_bootstrap_ci(frame: pd.DataFrame, probabilities: np.ndarray, rate: flo
     def interval(values):
         return {"lower_95": float(np.quantile(values, 0.025)), "upper_95": float(np.quantile(values, 0.975)),
                 "valid_week_block_resamples": len(values)} if values else None
-    return {"method": "calendar-week block bootstrap", "repeats_requested": repeats,
-            "pr_auc": interval(pr_values), "recall_at_alert_budget": interval(recall_values)}
+    base["successful_pr_auc_draws"] = len(pr_values)
+    base["successful_recall_draws"] = len(recall_values)
+    if not pr_values or not recall_values:
+        return {**base, "status": "insufficient_valid_draws", "pr_auc": interval(pr_values),
+                "recall_at_alert_budget": interval(recall_values),
+                "limitation": "Too few resamples contained the class support required by the metric."}
+    return {**base, "status": "estimated", "pr_auc": interval(pr_values),
+            "recall_at_alert_budget": interval(recall_values),
+            "limitation": "Week-block bootstrap uncertainty is conditional on this test period and the declared block length."}
 
 
 def group_metrics(frame: pd.DataFrame, probabilities: np.ndarray, threshold: float) -> dict:
@@ -168,6 +204,9 @@ def train(features: Path, metadata_path: Path, config_path: Path, artifact_path:
         raise ValueError("Feature sidecar does not declare the required RiskLens v2 schema.")
     if metadata.get("dataset_sha256") is None or metadata.get("source_research_commit") != json.loads((ROOT / "research/reported_metrics.json").read_text())["source_commit"]:
         raise ValueError("Feature sidecar must bind the dataset fingerprint and pinned research commit.")
+    prepared_sha256 = sha256_file(features)
+    if metadata.get("prepared_features_sha256") != prepared_sha256:
+        raise ValueError("Prepared parquet checksum differs from its sidecar; rebuild features before training.")
     frame = pd.read_parquet(features)
     missing = (set(MODEL_FEATURES) | {TARGET, "timestamp"}) - set(frame.columns)
     if missing:
@@ -219,6 +258,10 @@ def train(features: Path, metadata_path: Path, config_path: Path, artifact_path:
         raise RuntimeError("Commit the training code and configuration before building an artifact.")
 
     packages = {name: version(name) for name in ("numpy", "pandas", "scikit-learn", "xgboost", "duckdb", "pyarrow", "joblib")}
+    config_sha256 = hashlib.sha256(config_bytes).hexdigest()
+    run_material = f"{code_commit}:{metadata['dataset_sha256']}:{prepared_sha256}:{config_sha256}:{config['random_state']}"
+    run_id = hashlib.sha256(run_material.encode()).hexdigest()[:12]
+    test_calibration = calibration_summary(test[TARGET].to_numpy(), test_probabilities)
     counts = {}
     for name, part in (("train", train_frame), ("calibration", calibration), ("validation", validation), ("test", test)):
         counts[name] = {"sample_count": len(part), "positive_count": int(part[TARGET].sum()),
@@ -230,10 +273,12 @@ def train(features: Path, metadata_path: Path, config_path: Path, artifact_path:
         "label_definition": "Is_laundering == 1",
         "dataset_name": metadata.get("dataset_name", "SAML-D"),
         "dataset_sha256": metadata["dataset_sha256"],
-        "training_config_sha256": hashlib.sha256(config_bytes).hexdigest(),
+        "prepared_features_sha256": prepared_sha256,
+        "training_config_sha256": config_sha256,
         "split_definition": "Distinct timestamp boundaries: chronological train/calibration/validation/test fractions from the frozen config; equal event timestamps never cross a boundary.",
         "calibration_method": config["calibration_method"],
         "validation_metrics": metrics(validation[TARGET].to_numpy(), validation_probabilities, threshold, alert_rate),
+        "validation_calibration_summary": calibration_summary(validation[TARGET].to_numpy(), validation_probabilities),
         "training_package_versions": packages,
     }
     artifact = {
@@ -242,12 +287,15 @@ def train(features: Path, metadata_path: Path, config_path: Path, artifact_path:
         "decision_threshold": threshold, "alert_rate": alert_rate,
         "test_metrics": test_metrics, "baseline_test_metrics": baseline_metrics,
         "baseline_decision_threshold": baseline_threshold,
+        "decision_threshold_provenance": "calibrated XGBoost validation predictions at configured top-K alert budget",
+        "baseline_threshold_provenance": "calibrated logistic validation predictions at configured top-K alert budget",
+        "training_run_id": run_id, "test_calibration_summary": test_calibration,
         "test_confidence_intervals": bootstrap,
         "validation_probability_quantiles": [float(value) for value in np.quantile(validation_probabilities, np.linspace(0, 1, 1001))],
         "training_counts": counts, "training_config": config,
         "training_config_sha256": manifest["training_config_sha256"],
         "manifest": manifest, "package_versions": packages,
-        "model_version": f"risklens-causal-v2-{code_commit[:10]}",
+        "model_version": f"risklens-causal-v2-{code_commit[:8]}-{run_id}",
     }
     artifact_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -258,6 +306,10 @@ def train(features: Path, metadata_path: Path, config_path: Path, artifact_path:
                "training_code_commit": code_commit, "training_config_sha256": manifest["training_config_sha256"],
                "split_counts": counts, "decision_threshold": threshold, "alert_rate": alert_rate,
                "baseline_decision_threshold": baseline_threshold,
+               "decision_threshold_provenance": artifact["decision_threshold_provenance"],
+               "baseline_threshold_provenance": artifact["baseline_threshold_provenance"],
+               "training_run_id": run_id,
+               "test_calibration_summary": test_calibration,
                "test_metrics": test_metrics, "baseline_test_metrics": baseline_metrics,
                "test_confidence_intervals": bootstrap, "subgroup_metrics": group_metrics(test, test_probabilities, threshold),
                "training_package_versions": packages, "measured_at": datetime.now(timezone.utc).isoformat(),

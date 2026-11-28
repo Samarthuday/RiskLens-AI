@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from math import isfinite
 from typing import Literal
 from uuid import uuid4
 
@@ -11,7 +12,7 @@ class TransactionCreate(BaseModel):
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     sender_id: str = Field(min_length=2, max_length=64)
     receiver_id: str = Field(min_length=2, max_length=64)
-    amount: float = Field(gt=0, le=1_000_000_000)
+    amount: float = Field(gt=0, le=1_000_000_000, allow_inf_nan=False)
     payment_currency: str = Field(default="USD", min_length=3, max_length=3)
     received_currency: str = Field(default="USD", min_length=3, max_length=3)
     sender_location: str = Field(default="US", min_length=2, max_length=8)
@@ -33,7 +34,21 @@ class TransactionCreate(BaseModel):
     @field_validator("payment_currency", "received_currency")
     @classmethod
     def uppercase_currency(cls, value: str) -> str:
-        return value.upper()
+        value = value.upper()
+        if not value.isalpha():
+            raise ValueError("currency must contain three letters")
+        return value
+
+
+class ManualTransactionCreate(TransactionCreate):
+    """External ingestion contract: never invent model-required fields for manual records."""
+    payment_currency: str = Field(min_length=3, max_length=3)
+    received_currency: str = Field(min_length=3, max_length=3)
+    sender_location: str = Field(min_length=2, max_length=8)
+    receiver_location: str = Field(min_length=2, max_length=8)
+    payment_type: str = Field(max_length=32)
+    source: Literal["manual"] = "manual"
+    description: str = Field(default="", max_length=500)
 
 
 class TransactionView(TransactionCreate):
@@ -44,11 +59,11 @@ class TransactionView(TransactionCreate):
 class InvestigationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     transaction_id: str = Field(min_length=4, max_length=64)
-    false_positive_cost: float = Field(default=1.0, ge=0)
-    missed_event_cost: float = Field(default=100.0, ge=0, validation_alias=AliasChoices("missed_event_cost", "missed_fraud_cost"))
-    manual_review_cost: float = Field(default=0.25, ge=0)
-    review_effectiveness: float = Field(default=0.8, ge=0, le=1)
-    review_threshold: float | None = Field(default=None, gt=0, lt=1)
+    false_positive_cost: float = Field(default=1.0, ge=0, allow_inf_nan=False)
+    missed_event_cost: float = Field(default=100.0, ge=0, allow_inf_nan=False, validation_alias=AliasChoices("missed_event_cost", "missed_fraud_cost"))
+    manual_review_cost: float = Field(default=0.25, ge=0, allow_inf_nan=False)
+    review_effectiveness: float = Field(default=0.8, ge=0, le=1, allow_inf_nan=False)
+    review_threshold: float | None = Field(default=None, gt=0, lt=1, allow_inf_nan=False)
 
 
 class EvidenceItem(BaseModel):
@@ -74,8 +89,8 @@ class InvestigationReport(BaseModel):
     created_at: datetime
     data_mode: Literal["synthetic_demo", "replay", "manual"]
     model_version: str | None = None
-    model_risk_probability: float | None = Field(default=None, ge=0, le=1)
-    model_risk_score: float | None = Field(default=None, ge=0, le=100, description="Operational display score (calibrated probability multiplied by 100).")
+    model_risk_probability: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    model_risk_score: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False, description="Operational display score (calibrated probability multiplied by 100).")
     risk_classification: Literal["low", "medium", "high", "critical", "unavailable"]
     contributions: list[Contribution] | None = None
     explanation_status: Literal["available", "unavailable", "not_requested"]
@@ -122,15 +137,22 @@ class TransactionScoreRequest(BaseModel):
 
 class PolicySimulationRequest(BaseModel):
     probabilities: list[float] = Field(min_length=1, max_length=10000)
-    alert_budget: float = Field(default=0.005, gt=0, le=1)
-    false_positive_cost: float = Field(default=1.0, ge=0)
-    missed_event_cost: float = Field(default=100.0, ge=0, validation_alias=AliasChoices("missed_event_cost", "missed_fraud_cost"))
-    manual_review_cost: float = Field(default=0.25, ge=0)
-    review_effectiveness: float = Field(default=0.8, ge=0, le=1)
+    alert_budget: float = Field(default=0.005, gt=0, le=1, allow_inf_nan=False)
+    false_positive_cost: float = Field(default=1.0, ge=0, allow_inf_nan=False)
+    missed_event_cost: float = Field(default=100.0, ge=0, allow_inf_nan=False, validation_alias=AliasChoices("missed_event_cost", "missed_fraud_cost"))
+    manual_review_cost: float = Field(default=0.25, ge=0, allow_inf_nan=False)
+    review_effectiveness: float = Field(default=0.8, ge=0, le=1, allow_inf_nan=False)
+
+    @field_validator("probabilities", mode="before")
+    @classmethod
+    def require_json_numbers(cls, values):
+        if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in values):
+            raise ValueError("probabilities must contain JSON numbers, not strings or booleans")
+        return values
 
     @field_validator("probabilities")
     @classmethod
     def validate_probabilities(cls, values: list[float]) -> list[float]:
-        if any(value < 0 or value > 1 for value in values):
+        if any(not isfinite(value) or value < 0 or value > 1 for value in values):
             raise ValueError("probabilities must be between 0 and 1")
         return values

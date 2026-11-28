@@ -8,7 +8,13 @@ import pytest
 
 from app.features import build_feature_vector
 from scripts.build_training_features import build_features
-from scripts.train_v2 import metrics, temporal_split, threshold_at_alert_budget, top_k_mask
+from scripts.train_v2 import (
+    block_bootstrap_ci,
+    metrics,
+    temporal_split,
+    threshold_at_alert_budget,
+    top_k_mask,
+)
 
 
 def test_v2_batch_feature_builder_matches_online_point_in_time_contract(tmp_path):
@@ -86,3 +92,14 @@ def test_each_model_selects_its_threshold_from_its_own_validation_scores():
     test_result = metrics(np.array([1, 0, 1, 0]), baseline_validation, baseline_threshold, .25)
     assert test_result["decision_threshold"] == baseline_threshold
     assert test_result["realized_threshold_alert_rate"] == .25
+
+
+def test_week_bootstrap_suppresses_intervals_when_only_one_block_is_available():
+    frame = pd.DataFrame({"timestamp": pd.to_datetime(["2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09"], utc=True),
+                          "Is_laundering": [0, 1, 0, 1]})
+    result = block_bootstrap_ci(frame, np.array([.1, .9, .2, .8]), .25, seed=42)
+    assert result["status"] == "insufficient_blocks"
+    assert result["distinct_block_count"] == 1
+    assert result["positive_count"] == 2
+    assert result["pr_auc"] is None
+    assert result["recall_at_alert_budget"] is None

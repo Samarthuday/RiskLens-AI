@@ -105,7 +105,10 @@ def predict(artifact: dict, vector: dict) -> tuple[float, float]:
     transformed = artifact["preprocessor"].transform(frame)
     raw_probability = artifact["model"].predict_proba(transformed)[:, 1]
     calibrated = float(artifact["calibrator"].predict(raw_probability)[0])
-    return calibrated, (time.perf_counter() - started) * 1000
+    elapsed = (time.perf_counter() - started) * 1000
+    if not math.isfinite(calibrated) or not 0 <= calibrated <= 1 or not math.isfinite(elapsed):
+        raise ValueError("model returned a non-finite or out-of-range inference result")
+    return calibrated, elapsed
 
 
 def score_with_version(artifact: dict | None, vector: dict) -> tuple[float | None, float, str | None]:
