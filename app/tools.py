@@ -52,10 +52,16 @@ class ToolSpec:
 class ToolRegistry:
     """Explicit allow-list; bounded calls, validated arguments, no SQL/code/filesystem tool."""
 
-    def __init__(self, max_calls: int = 8):
+    def __init__(self, max_calls: int = 8, on_event: Callable[[dict[str, Any]], None] | None = None):
         self.max_calls = max_calls
+        self.on_event = on_event
         self.specs: dict[str, ToolSpec] = {}
         self.trace: list[dict[str, Any]] = []
+
+    def _record(self, event: dict[str, Any]) -> None:
+        self.trace.append(event)
+        if self.on_event is not None:
+            self.on_event(event)
 
     def register(self, spec: ToolSpec) -> None:
         if spec.name in self.specs:
@@ -68,14 +74,15 @@ class ToolRegistry:
         if len(self.trace) >= self.max_calls:
             raise RuntimeError("investigation tool-call limit reached")
         spec = self.specs[name]
-        params = spec.input_model.model_validate(arguments)
         started = time.perf_counter()
+        call_id = f"TC-{len(self.trace) + 1:02d}"
         try:
+            params = spec.input_model.model_validate(arguments)
             result = spec.handler(params.model_dump())
         except Exception as error:
-            self.trace.append({"call_id": f"TC-{len(self.trace) + 1:02d}", "tool": name, "duration_ms": (time.perf_counter() - started) * 1000, "success": False, "error_type": type(error).__name__})
+            self._record({"call_id": call_id, "tool": name, "duration_ms": (time.perf_counter() - started) * 1000, "success": False, "error_type": type(error).__name__})
             raise
-        self.trace.append({"call_id": f"TC-{len(self.trace) + 1:02d}", "tool": name, "duration_ms": (time.perf_counter() - started) * 1000, "success": True, "result_summary": _result_summary(result)})
+        self._record({"call_id": call_id, "tool": name, "duration_ms": (time.perf_counter() - started) * 1000, "success": True, "result_summary": _result_summary(result)})
         return result
 
 
@@ -92,8 +99,8 @@ def _result_summary(result: Any) -> dict[str, Any]:
     return {"result_type": type(result).__name__}
 
 
-def build_tool_registry(store, artifact, review_threshold: float) -> ToolRegistry:
-    registry = ToolRegistry(max_calls=8)
+def build_tool_registry(store, artifact, review_threshold: float, on_event=None) -> ToolRegistry:
+    registry = ToolRegistry(max_calls=8, on_event=on_event)
 
     def get_transaction(args):
         row = store.get_transaction(args["transaction_id"])

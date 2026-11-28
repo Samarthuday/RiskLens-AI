@@ -135,6 +135,28 @@ def test_transaction_investigation_and_review_persist(tmp_path):
     assert client.get("/api/v1/monitoring/metrics").json()["investigation_count"] == 1
 
 
+def test_cold_start_and_single_history_do_not_create_reassuring_amount_evidence(tmp_path):
+    app = create_app(tmp_path / "missing.joblib", tmp_path / "cold.sqlite3")
+    client = TestClient(app)
+    event_time = datetime(2025, 5, 1, tzinfo=timezone.utc)
+    cold = tx("cold_start_case", event_time).model_dump(mode="python")
+    app.state.store.add_transaction(cold)
+    first = client.post("/api/v1/investigations", json={"transaction_id": "cold_start_case"}).json()
+    e03 = next(item for item in first["evidence"] if item["evidence_id"] == "E-03")
+    assert "unavailable" in e03["statement"].lower()
+    assert any("not assessable" in item.lower() for item in first["missing_information"])
+    assert not any("standard deviation" in item.lower() for item in first["counter_evidence"])
+
+    prior = tx("one_prior", event_time - timedelta(days=1), amount=100).model_dump(mode="python")
+    app.state.store.add_transaction(prior)
+    next_event = tx("one_prior_case", event_time + timedelta(days=1), amount=100).model_dump(mode="python")
+    app.state.store.add_transaction(next_event)
+    second = client.post("/api/v1/investigations", json={"transaction_id": "one_prior_case"}).json()
+    e03 = next(item for item in second["evidence"] if item["evidence_id"] == "E-03")
+    assert "unavailable" in e03["statement"].lower()
+    assert not any("standard deviation" in item.lower() for item in second["counter_evidence"])
+
+
 def test_api_policy_simulator_does_not_claim_supervised_metrics(tmp_path):
     client = TestClient(create_app(tmp_path / "missing.joblib", tmp_path / "db.sqlite3"))
     response = client.post("/api/v1/policies/simulate", json={"probabilities": [.01, .6, .4], "alert_budget": .5})
@@ -206,6 +228,8 @@ def test_transaction_ingestion_is_idempotent_and_rejects_conflicting_reuse(tmp_p
     payload = {
         "transaction_id": "txn_idem_1", "timestamp": "2025-03-01T13:45:00Z",
         "sender_id": "acct_1", "receiver_id": "acct_2", "amount": 100,
+        "payment_currency": "INR", "received_currency": "INR",
+        "sender_location": "IN", "receiver_location": "IN", "payment_type": "Transfer",
         "description": " synthetic test ", "source": "manual",
     }
     first = client.post("/api/v1/transactions", json=payload)
@@ -221,7 +245,15 @@ def test_api_cannot_forge_simulator_provenance(tmp_path):
     client = TestClient(create_app(tmp_path / "missing.joblib", tmp_path / "db.sqlite3"))
     response = client.post("/api/v1/transactions", json={
         "transaction_id": "txn_source_1", "sender_id": "acct_1", "receiver_id": "acct_2",
-        "amount": 10, "source": "simulator",
+        "amount": 10, "payment_currency": "INR", "received_currency": "INR",
+        "sender_location": "IN", "receiver_location": "IN", "payment_type": "Transfer",
+        "source": "simulator",
+    })
+    assert response.status_code == 422
+    response = client.post("/api/v1/transactions", json={
+        "transaction_id": "txn_source_1", "sender_id": "acct_1", "receiver_id": "acct_2",
+        "amount": 10, "payment_currency": "INR", "received_currency": "INR",
+        "sender_location": "IN", "receiver_location": "IN", "payment_type": "Transfer",
     })
     assert response.status_code == 201
     assert response.json()["transaction"]["source"] == "manual"
@@ -230,6 +262,92 @@ def test_api_cannot_forge_simulator_provenance(tmp_path):
     listed = client.get("/api/v1/transactions?limit=1").json()["items"][0]
     assert listed["latest_probability"] == 0.25
     assert client.get("/api/v1/monitoring/metrics").json()["unique_scored_transactions"] == 1
+
+
+def test_manual_ingestion_requires_model_context_and_finite_amount(tmp_path):
+    client = TestClient(create_app(tmp_path / "missing.joblib", tmp_path / "db.sqlite3"))
+    base = {"transaction_id": "txn_manual", "sender_id": "acct_1", "receiver_id": "acct_2", "amount": 10}
+    assert client.post("/api/v1/transactions", json=base).status_code == 422
+    complete = {**base, "payment_currency": "INR", "received_currency": "INR",
+                "sender_location": "IN", "receiver_location": "IN", "payment_type": "Transfer"}
+    assert client.post("/api/v1/transactions", json={**complete, "amount": "NaN"}).status_code == 422
+    assert client.post("/api/v1/transactions", json={**complete, "payment_currency": "1$X"}).status_code == 422
+
+
+@pytest.mark.parametrize("invalid", [["NaN", 0.2], [float("inf"), 0.2], [float("-inf"), 0.2], ["0.2", 0.3], [True, 0.4]])
+def test_policy_api_rejects_non_finite_or_non_numeric_probabilities(tmp_path, invalid):
+    client = TestClient(create_app(tmp_path / "missing.joblib", tmp_path / "db.sqlite3"))
+    response = client.post("/api/v1/policies/simulate", content=json.dumps({"probabilities": invalid}, allow_nan=True),
+                           headers={"content-type": "application/json"})
+    assert response.status_code == 422
+    assert isinstance(response.json()["detail"], list)
+
+
+def test_readiness_checks_writable_storage_and_allows_evidence_only(tmp_path, monkeypatch):
+    app = create_app(tmp_path / "missing.joblib", tmp_path / "ready.sqlite3")
+    client = TestClient(app)
+    response = client.get("/ready")
+    assert response.status_code == 200
+    assert response.json()["workflow"] == "evidence_only"
+
+    def fail_connect():
+        raise OSError("simulated storage failure")
+
+    monkeypatch.setattr(app.state.store, "connect", fail_connect)
+    response = client.get("/ready")
+    assert response.status_code == 503
+    assert response.json()["database"] == "unavailable"
+
+
+def test_score_drift_uses_only_latest_observation_per_active_model(tmp_path, monkeypatch):
+    import app.main as main_module
+
+    artifact = {"model_version": "active-v2", "validation_probability_quantiles": list(np.linspace(0, 1, 101))}
+    monkeypatch.setattr(main_module, "load_artifact", lambda *_: (artifact, None, "sha"))
+    app = main_module.create_app(tmp_path / "fixture.joblib", tmp_path / "drift.sqlite3")
+    client = TestClient(app)
+    for index in range(20):
+        txn = f"txn_drift_{index:02d}"
+        app.state.store.record_prediction(txn, "active-v2", index / 20, 1.0)
+        app.state.store.record_prediction(txn, "active-v2", index / 20, 1.0)
+        app.state.store.record_prediction(txn, "legacy-v1", .99, 1.0)
+    first = client.get("/api/v1/monitoring/drift").json()
+    assert first["status"] == "measured"
+    assert first["observations"] == 20
+    assert first["prediction_calls"] == 40
+    assert first["model_version"] == "active-v2"
+
+    for index in range(100):
+        app.state.store.record_prediction(f"old_only_{index}", "legacy-v1", .99, 1.0)
+    second = client.get("/api/v1/monitoring/drift").json()
+    assert second["population_stability_index"] == first["population_stability_index"]
+    assert second["observations"] == 20
+
+
+def test_tool_failure_is_audited_and_counted_while_model_abstains(tmp_path, monkeypatch):
+    import app.main as main_module
+    import app.tools as tool_module
+    from app.config import Settings
+
+    settings = Settings()
+    settings.session_isolation = False
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(main_module, "load_artifact", lambda *_: ({"decision_threshold": .5, "model_version": "fixture"}, None, "trusted"))
+    monkeypatch.setattr(tool_module, "score_with_version", lambda *_: (_ for _ in ()).throw(RuntimeError("fixture scorer error")))
+    app = main_module.create_app(tmp_path / "fixture.joblib", tmp_path / "tool-failure.sqlite3")
+    client = TestClient(app)
+    client.post("/api/v1/simulation/reset?count=4")
+    transaction = client.get("/api/v1/transactions").json()["items"][0]
+
+    response = client.post("/api/v1/investigations", json={"transaction_id": transaction["transaction_id"]})
+    assert response.status_code == 200
+    assert response.json()["model_risk_probability"] is None
+    assert any("scoring failed" in item.lower() for item in response.json()["missing_information"])
+    metrics = client.get("/api/v1/monitoring/metrics").json()
+    assert metrics["tool_failure_count"] == 1
+    trace = client.get(f"/api/v1/investigations/{response.json()['investigation_id']}/trace").json()["events"]
+    failures = [event for event in trace if event["event_type"] == "tool_invocation" and not event["details"]["success"]]
+    assert len(failures) == 1
 
 
 def test_chunked_request_body_over_limit_is_rejected(tmp_path):

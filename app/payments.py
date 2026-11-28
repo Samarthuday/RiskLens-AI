@@ -7,6 +7,12 @@ import re
 from typing import Any
 
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+SUPPORTED_PAYMENT_EVENTS = {
+    "payment.authorized": "authorized",
+    "payment.captured": "captured",
+    "payment.failed": "failed",
+}
+KNOWN_PAYMENT_STATUSES = {"created", "attempted", "authorized", "captured", "failed"}
 
 
 class WebhookError(ValueError):
@@ -31,8 +37,8 @@ def normalize_payment_event(raw_body: bytes, provider_event_id: str, received_at
     if not isinstance(payload, dict):
         raise WebhookError("webhook body must be a JSON object")
     event_type = payload.get("event")
-    if not isinstance(event_type, str) or not event_type.startswith("payment."):
-        raise WebhookError("only payment.* notification events are accepted")
+    if not isinstance(event_type, str) or not re.fullmatch(r"payment\.[a-z_.]+", event_type):
+        raise WebhookError("event name is malformed")
     created_at = payload.get("created_at")
     if not isinstance(created_at, int) or isinstance(created_at, bool) or created_at <= 0:
         raise WebhookError("event created_at must be a positive Unix timestamp")
@@ -49,10 +55,13 @@ def normalize_payment_event(raw_body: bytes, provider_event_id: str, received_at
     order_id = payment.get("order_id")
     if not isinstance(payment_id, str) or not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
         raise WebhookError("payment entity has an invalid payment id")
-    if not isinstance(status, str) or len(status) > 32:
-        raise WebhookError("payment entity has an invalid status")
-    if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
-        raise WebhookError("payment amount must be an integer in provider currency subunits")
+    if not isinstance(status, str) or status not in KNOWN_PAYMENT_STATUSES:
+        raise WebhookError("payment entity has an unsupported status")
+    supported_status = SUPPORTED_PAYMENT_EVENTS.get(event_type)
+    if supported_status is not None and status != supported_status:
+        raise WebhookError(f"{event_type} requires payment status {supported_status}")
+    if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+        raise WebhookError("payment amount must be a positive integer in provider currency subunits")
     if not isinstance(currency, str) or not re.fullmatch(r"[A-Za-z]{3}", currency):
         raise WebhookError("payment entity has an invalid currency code")
     if method is not None and (not isinstance(method, str) or len(method) > 32):
@@ -62,6 +71,7 @@ def normalize_payment_event(raw_body: bytes, provider_event_id: str, received_at
     return {
         "provider_event_id": provider_event_id,
         "event_type": event_type,
+        "processing_outcome": "pending" if supported_status else "ignored_unsupported_event",
         "payment_id": payment_id,
         "order_id": order_id,
         "amount_subunits": amount,

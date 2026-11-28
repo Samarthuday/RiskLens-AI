@@ -1,7 +1,5 @@
 """Optional read-only MCP tools over the local RiskLens SQLite store."""
 
-from datetime import datetime, timezone
-
 from mcp.server.fastmcp import FastMCP
 
 from app.config import get_settings
@@ -29,14 +27,18 @@ def get_transaction(transaction_id: str) -> dict:
 
 
 @mcp.tool()
-def get_account_history(account_id: str, limit: int = 20) -> dict:
-    """Retrieve up to 50 recent sender-side records without descriptions or arbitrary SQL."""
-    if not 1 <= limit <= 50 or len(account_id) > 64:
-        raise ValueError("limit must be 1–50 and account_id at most 64 characters")
-    rows = store.history(before=datetime.now(timezone.utc).isoformat(), sender_id=account_id)
-    rows = rows[-limit:]
+def get_account_history(transaction_id: str, limit: int = 20) -> dict:
+    """Retrieve bounded sender history strictly before the anchored transaction's event time."""
+    if not 1 <= limit <= 50 or len(transaction_id) > 64:
+        raise ValueError("limit must be 1–50 and transaction_id at most 64 characters")
+    anchor = store.get_transaction(transaction_id)
+    if anchor is None:
+        return {"found": False, "detail": "anchor transaction not found in the operator workspace"}
+    rows = store.sender_history_before(anchor, limit)
     fields = ("transaction_id", "timestamp", "receiver_id", "amount", "payment_currency")
-    return {"count": len(rows), "items": [{key: row[key] for key in fields} for row in rows]}
+    return {"found": True, "as_of_transaction_id": transaction_id,
+            "as_of_timestamp": anchor["timestamp"], "scope": "sender history strictly before event time",
+            "count": len(rows), "items": [{key: row[key] for key in fields} for row in rows]}
 
 
 @mcp.tool()

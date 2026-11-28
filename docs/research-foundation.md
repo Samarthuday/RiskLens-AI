@@ -39,20 +39,19 @@ The contract test suite covers point-in-time exclusion, 24-hour/30-day boundarie
 
 At the readiness-report audit time, the source checkout had a legacy artifact that RiskLens correctly rejects. It also contains a local licensed 950 MB raw CSV and a generated feature parquet, neither of which is copied into this repository. The source `data/README.md` identifies SAML-D as CC BY-NC-SA 4.0; that does not establish unrestricted commercial use or distribution rights.
 
-Do not interpret the research metrics or the legacy binary as proof that a v2 artifact is present. After confirming the intended local use is permitted and placing the authorized raw data at `data/raw/SAML-D.csv`, build and train with the committed RiskLens contract:
+Do not interpret the research metrics or the legacy binary as proof that a v2 artifact is present. Confirm the intended local use is permitted. Keep the terminal in the **RiskLens-AI repository** and place the authorized CSV at `RiskLens-AI/data/raw/SAML-D.csv` (or pass another path with `--input`). The separate research checkout is only for inspecting the pinned upstream provenance; its tree is not modified and does not contain the RiskLens training scripts. From the RiskLens repository root, run:
 
 ```bash
-git clone https://github.com/Samarthuday/Quantitative-Transaction-Risk-Modeling.git research-source
-cd research-source
-git checkout bbe79212099c9d81c74c643362d52c228db7db08
 python -m pip install -r requirements.lock
+python -m pip install --no-deps --no-build-isolation -e .
 python scripts/build_training_features.py
 python scripts/train_v2.py
 shasum -a 256 build/risk_model.joblib
 python scripts/verify_artifact.py --artifact build/risk_model.joblib --sha256 YOUR_SHA256
 ```
 
-The batch builder uses point-in-time range windows, excludes equal timestamps, and uses the same corrected sender/currency counterparty HHI as the online feature builder. Tests compare every declared feature on a fixture. Training uses chronological train/calibration/validation/test partitions, fits preprocessing only on train, calibration only on calibration, chooses alert capacity threshold on validation, evaluates the final test once, and compares a calibrated logistic baseline. The report includes sample and positive counts, prevalence, subgroup metrics, fixed-threshold confusion counts, and calendar-week block-bootstrap intervals. The saved artifact includes a checksum-bound manifest with source/training commits, raw dataset hash, config hash, split, metrics, and package versions.
+The builder records accepted/rejected row counts and non-exclusive rejection reasons, interprets timezone-free source event times as UTC, and writes a SHA-256 for both the raw CSV and prepared Parquet. Training verifies both provenance and the prepared-data checksum. The model version binds the committed training code, raw/prepared data fingerprints, config and seed. The test report includes model-specific validation thresholds, realized test alert rates, a reliability table and block-bootstrap support details. Calendar-week intervals are suppressed when fewer than two distinct test weeks are present.
+
 
 Training writes only to ignored local build/data directories. Do not redistribute the model until the SAML-D license question is resolved. Joblib/pickle artifacts must only come from trusted, pinned training runs.
 

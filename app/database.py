@@ -33,40 +33,43 @@ class Store:
             ACTIVE_SESSION_ID.reset(token)
 
     def prune_expired_sessions(self, max_age_seconds: int = 30 * 24 * 60 * 60,
-                               max_sessions: int = 500, preserve_session_id: str | None = None) -> int:
+                               max_sessions: int = 500, preserve_session_id: str | None = None,
+                               protected_session_ids: set[str] | None = None) -> list[str]:
         directory = self.path.parent / "sessions"
         if not directory.exists():
-            return 0
+            return []
         cutoff = datetime.now(timezone.utc).timestamp() - max_age_seconds
-        removed = 0
+        removed_ids: list[str] = []
         preserve = self.session_path(preserve_session_id) if preserve_session_id else None
+        protected = {self.session_path(item) for item in (protected_session_ids or set())}
+        if preserve is not None:
+            protected.add(preserve)
 
         def discard(candidate: Path) -> None:
             candidate.unlink(missing_ok=True)
             candidate.with_name(candidate.name + "-wal").unlink(missing_ok=True)
             candidate.with_name(candidate.name + "-shm").unlink(missing_ok=True)
             self._initialized_paths.discard(candidate)
+            removed_ids.append(candidate.stem)
 
         files = list(directory.glob("*.sqlite3"))
         for candidate in files:
             try:
-                if candidate != preserve and candidate.stat().st_mtime < cutoff:
+                if candidate not in protected and candidate.stat().st_mtime < cutoff:
                     discard(candidate)
-                    removed += 1
             except OSError:
                 continue
         files = sorted(directory.glob("*.sqlite3"), key=lambda item: item.stat().st_mtime)
         while len(files) > max_sessions:
-            candidate = next((item for item in files if item != preserve), None)
+            candidate = next((item for item in files if item not in protected), None)
             if candidate is None:
                 break
             try:
                 discard(candidate)
                 files.remove(candidate)
-                removed += 1
             except OSError:
                 break
-        return removed
+        return removed_ids
 
     def connect(self) -> sqlite3.Connection:
         session_id = ACTIVE_SESSION_ID.get()
@@ -129,9 +132,18 @@ class Store:
                     payment_status TEXT NOT NULL,
                     event_created_at TEXT NOT NULL,
                     received_at TEXT NOT NULL,
-                    payload_sha256 TEXT NOT NULL
+                    payload_sha256 TEXT NOT NULL,
+                    processing_outcome TEXT NOT NULL DEFAULT 'pending'
                 );
                 CREATE INDEX IF NOT EXISTS ix_razorpay_events_payment ON razorpay_events(payment_id, event_created_at);
+                CREATE TABLE IF NOT EXISTS razorpay_deliveries (
+                    delivery_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider_event_id TEXT NOT NULL,
+                    received_at TEXT NOT NULL,
+                    payload_sha256 TEXT NOT NULL,
+                    outcome TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_razorpay_deliveries_event ON razorpay_deliveries(provider_event_id);
                 CREATE TABLE IF NOT EXISTS razorpay_payments (
                     payment_id TEXT PRIMARY KEY,
                     order_id TEXT,
@@ -144,6 +156,9 @@ class Store:
                     event_count INTEGER NOT NULL
                 );
         """)
+        event_columns = {row[1] for row in db.execute("PRAGMA table_info(razorpay_events)")}
+        if "processing_outcome" not in event_columns:
+            db.execute("ALTER TABLE razorpay_events ADD COLUMN processing_outcome TEXT NOT NULL DEFAULT 'pending'")
 
     @staticmethod
     def _iso(value: datetime | None = None) -> str:
@@ -205,6 +220,14 @@ class Store:
             rows = db.execute(f"SELECT * FROM transactions WHERE {column}=? AND timestamp<? ORDER BY timestamp", (identity, before)).fetchall()
         return [dict(row) for row in rows]
 
+    def sender_history_before(self, transaction: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+        """Return a bounded, event-time-bounded account history for a known transaction."""
+        with self.connect() as db:
+            rows = db.execute("""SELECT * FROM transactions
+                WHERE sender_id=? AND timestamp<? ORDER BY timestamp DESC, transaction_id DESC LIMIT ?""",
+                (transaction["sender_id"], transaction["timestamp"], limit)).fetchall()
+        return [dict(row) for row in reversed(rows)]
+
     def feature_history(self, transaction: dict[str, Any]) -> list[dict[str, Any]]:
         """Fetch only the event's sender and receiver histories using indexed lookups."""
         before = transaction["timestamp"]
@@ -238,6 +261,12 @@ class Store:
             else:
                 rows = db.execute("SELECT report_json FROM investigations ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         return [json.loads(row["report_json"]) for row in rows]
+
+    def count_investigations(self, transaction_id: str | None = None) -> int:
+        with self.connect() as db:
+            if transaction_id:
+                return int(db.execute("SELECT COUNT(*) FROM investigations WHERE transaction_id=?", (transaction_id,)).fetchone()[0])
+            return int(db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0])
 
     def investigation_trace(self, investigation_id: str) -> list[dict[str, Any]]:
         with self.connect() as db:
@@ -286,18 +315,30 @@ class Store:
             previous = db.execute("SELECT * FROM razorpay_events WHERE provider_event_id=?",
                                   (event["provider_event_id"],)).fetchone()
             if previous:
+                db.execute("INSERT INTO razorpay_deliveries (provider_event_id,received_at,payload_sha256,outcome) VALUES (?,?,?,?)",
+                           (event["provider_event_id"], event["received_at"], event["payload_sha256"], "duplicate_delivery"))
                 snapshot = db.execute("SELECT * FROM razorpay_payments WHERE payment_id=?",
                                       (event["payment_id"],)).fetchone()
-                return False, dict(snapshot) if snapshot else {"payment_id": event["payment_id"]}
-            db.execute("""INSERT INTO razorpay_events VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (
-                event["provider_event_id"], event["event_type"], event["payment_id"], event["order_id"],
-                event["amount_subunits"], event["currency"], event["payment_method"], event["payment_status"],
-                event_created_at, event["received_at"], event["payload_sha256"],
-            ))
+                return False, ({**dict(snapshot), "_processing_outcome": "duplicate_delivery"}
+                               if snapshot else {"payment_id": event["payment_id"], "_processing_outcome": "duplicate_delivery"})
             existing = db.execute("SELECT * FROM razorpay_payments WHERE payment_id=?",
                                   (event["payment_id"],)).fetchone()
-            should_advance = existing is None
-            if existing:
+            outcome = event.get("processing_outcome", "pending")
+            if existing and (existing["amount_subunits"] != event["amount_subunits"]
+                             or existing["currency"] != event["currency"]
+                             or (existing["order_id"] and event["order_id"] and existing["order_id"] != event["order_id"])):
+                outcome = "inconsistent_payment_fields"
+            db.execute("""INSERT INTO razorpay_events
+                (provider_event_id,event_type,payment_id,order_id,amount_subunits,currency,payment_method,
+                 payment_status,event_created_at,received_at,payload_sha256,processing_outcome)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                event["provider_event_id"], event["event_type"], event["payment_id"], event["order_id"],
+                event["amount_subunits"], event["currency"], event["payment_method"], event["payment_status"],
+                event_created_at, event["received_at"], event["payload_sha256"], outcome,
+            ))
+            should_process = outcome == "pending"
+            should_advance = existing is None and should_process
+            if existing and should_process:
                 current_time = datetime.fromisoformat(existing["latest_event_created_at"])
                 incoming_time = datetime.fromisoformat(event_created_at)
                 current_status = existing["payment_status"]
@@ -306,12 +347,12 @@ class Store:
                 incoming_rank = {"created": 0, "attempted": 0, "failed": 1, "authorized": 2, "captured": 3}.get(incoming_status, 0)
                 is_captured_terminal = current_status == "captured" and incoming_status != "captured"
                 should_advance = not is_captured_terminal and (incoming_time > current_time or (incoming_time == current_time and incoming_rank >= current_rank))
-            if existing is None:
+            if should_advance:
                 db.execute("""INSERT INTO razorpay_payments VALUES (?,?,?,?,?,?,?,?,1)""", (
                     event["payment_id"], event["order_id"], event["amount_subunits"], event["currency"],
                     event["payment_method"], event["payment_status"], event_created_at, event["received_at"],
                 ))
-            else:
+            elif existing and should_process:
                 db.execute("UPDATE razorpay_payments SET event_count=event_count+1 WHERE payment_id=?",
                            (event["payment_id"],))
                 if should_advance:
@@ -322,7 +363,13 @@ class Store:
                     ))
             snapshot = db.execute("SELECT * FROM razorpay_payments WHERE payment_id=?",
                                   (event["payment_id"],)).fetchone()
-        return True, dict(snapshot)
+            final_outcome = outcome if outcome != "pending" else ("processed" if should_advance else "stale_event_ignored")
+            db.execute("UPDATE razorpay_events SET processing_outcome=? WHERE provider_event_id=?",
+                       (final_outcome, event["provider_event_id"]))
+            db.execute("INSERT INTO razorpay_deliveries (provider_event_id,received_at,payload_sha256,outcome) VALUES (?,?,?,?)",
+                       (event["provider_event_id"], event["received_at"], event["payload_sha256"], final_outcome))
+        return True, ({**dict(snapshot), "_processing_outcome": final_outcome}
+                      if snapshot else {"payment_id": event["payment_id"], "_processing_outcome": final_outcome})
 
     def list_razorpay_payments(self, limit: int = 100, status: str | None = None,
                                currency: str | None = None, method: str | None = None,
@@ -343,7 +390,7 @@ class Store:
         clause = " WHERE " + " AND ".join(where) if where else ""
         with self.connect() as db:
             total = db.execute("SELECT COUNT(*) FROM razorpay_payments" + clause, params).fetchone()[0]
-            rows = db.execute("SELECT * FROM razorpay_payments" + clause +
+            rows = db.execute("SELECT p.*, (SELECT COUNT(*) FROM razorpay_deliveries d JOIN razorpay_events e ON e.provider_event_id=d.provider_event_id WHERE e.payment_id=p.payment_id) AS delivery_attempt_count FROM razorpay_payments p" + clause +
                               " ORDER BY latest_event_created_at DESC, payment_id DESC LIMIT ?",
                               (*params, limit)).fetchall()
         return [dict(row) for row in rows], total
@@ -351,7 +398,7 @@ class Store:
     def list_razorpay_events(self, payment_id: str, limit: int = 100) -> list[dict[str, Any]]:
         with self.connect() as db:
             rows = db.execute("""SELECT provider_event_id,event_type,payment_id,order_id,amount_subunits,currency,
-                payment_method,payment_status,event_created_at,received_at FROM razorpay_events WHERE payment_id=?
+                payment_method,payment_status,event_created_at,received_at,processing_outcome FROM razorpay_events WHERE payment_id=?
                 ORDER BY event_created_at DESC, provider_event_id DESC LIMIT ?""", (payment_id, limit)).fetchall()
         return [dict(row) for row in rows]
 

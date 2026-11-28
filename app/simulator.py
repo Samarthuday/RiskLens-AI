@@ -1,5 +1,6 @@
 """Seeded synthetic payment stream. No ground-truth fraud label is generated or exposed."""
 
+import hashlib
 import random
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -81,3 +82,10 @@ class SimulatorPool:
         else:
             self._instances.move_to_end(session_id)
         return self._instances[session_id]
+
+    def remove_sessions(self, session_hashes: list[str]) -> None:
+        """Drop simulator state whenever its matching persisted session was evicted."""
+        removed = set(session_hashes)
+        for session_id in list(self._instances):
+            if hashlib.sha256(session_id.encode()).hexdigest() in removed:
+                self._instances.pop(session_id, None)

@@ -85,6 +85,9 @@ def test_account_history_excludes_current_future_and_unrelated_records(tmp_path)
     history = client.get("/api/v1/transactions/current_event/history?limit=1").json()
     assert history["total"] == 2
     assert [r["transaction_id"] for r in history["items"]] == ["history_receiver"]
+    anchor = app.state.store.get_transaction("current_event")
+    bounded = app.state.store.sender_history_before(anchor, 50)
+    assert [r["transaction_id"] for r in bounded] == ["history_early"]
     assert client.get("/api/v1/transactions/nonexistent/history").status_code == 404
     assert client.get("/api/v1/transactions/current_event/history?limit=101").status_code == 422
 
@@ -157,12 +160,12 @@ def test_razorpay_test_webhook_signature_dedup_and_out_of_order_events(tmp_path,
     app = main_module.create_app(tmp_path / "missing.joblib", tmp_path / "payments.sqlite3")
     client = TestClient(app)
 
-    def send(event_id, event_type, status, created_at):
+    def send(event_id, event_type, status, created_at, amount=12999):
         body = json.dumps({
             "event": event_type, "created_at": created_at,
             "payload": {"payment": {"entity": {
                 "entity": "payment", "id": "pay_demo123", "order_id": "order_demo123",
-                "amount": 12999, "currency": "INR", "method": "card", "status": status,
+                "amount": amount, "currency": "INR", "method": "card", "status": status,
                 "email": "must-not-be-stored@example.test", "contact": "+910000000000",
             }}},
         }, separators=(",", ":")).encode()
@@ -176,13 +179,26 @@ def test_razorpay_test_webhook_signature_dedup_and_out_of_order_events(tmp_path,
         "x-razorpay-signature": "0" * 64, "x-razorpay-event-id": "evt_bad",
     })
     assert bad.status_code == 401
+    wrong_owner = client.post("/api/v1/payments/session", json={"token": "wrong-token"})
+    assert wrong_owner.status_code == 403
+    owner = client.post("/api/v1/payments/session", json={"token": "owner-read-token"})
+    assert owner.status_code == 200
+    assert "httponly" in owner.headers.get("set-cookie", "").lower()
     captured = send("evt_capture", "payment.captured", "captured", 200)
     assert captured.status_code == 202 and captured.json()["accepted"] is True
     duplicate = send("evt_capture", "payment.captured", "captured", 200)
     assert duplicate.status_code == 202 and duplicate.json()["duplicate"] is True
     stale_authorization = send("evt_authorize", "payment.authorized", "authorized", 100)
     assert stale_authorization.status_code == 202
-    assert client.get("/api/v1/payments").status_code == 403
+    unsupported = send("evt_unknown", "payment.not_a_supported_event", "captured", 201)
+    assert unsupported.status_code == 202
+    assert unsupported.json()["processing"] == "ignored_unsupported_event"
+    conflict = send("evt_conflict", "payment.authorized", "authorized", 202, amount=13000)
+    assert conflict.status_code == 202
+    assert conflict.json()["processing"] == "inconsistent_payment_fields"
+    inconsistent = send("evt_mismatch", "payment.captured", "authorized", 202)
+    assert inconsistent.status_code == 422
+    assert client.get("/api/v1/payments").status_code == 200
     listing = client.get("/api/v1/payments", headers={"authorization": "Bearer owner-read-token"}).json()
     assert listing["total"] == 1
     payment = listing["items"][0]
@@ -190,8 +206,11 @@ def test_razorpay_test_webhook_signature_dedup_and_out_of_order_events(tmp_path,
     assert payment["amount_subunits"] == 12999
     assert payment["currency"] == "INR"
     assert payment["event_count"] == 2
+    assert payment["delivery_attempt_count"] == 5
     assert "email" not in payment and "contact" not in payment
     timeline = client.get("/api/v1/payments/pay_demo123/events", headers={
         "authorization": "Bearer owner-read-token",
     }).json()
-    assert timeline["count"] == 2
+    assert timeline["count"] == 4
+    assert "ignored_unsupported_event" in {item["processing_outcome"] for item in timeline["items"]}
+    assert "inconsistent_payment_fields" in {item["processing_outcome"] for item in timeline["items"]}

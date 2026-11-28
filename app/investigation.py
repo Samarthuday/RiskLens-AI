@@ -105,7 +105,8 @@ def validate_report(report: dict, store) -> None:
         raise ValueError("report cites evidence that was not retrieved")
     if validated.narrative_summary:
         try:
-            validate_narrative(validated.narrative_summary, validated.cited_evidence_ids, set(evidence_ids))
+            validate_narrative(validated.narrative_summary, validated.cited_evidence_ids,
+                               [item.model_dump() for item in validated.evidence])
         except ValueError as error:
             raise ValueError(f"invalid AI narrative: {error}") from error
 
@@ -117,7 +118,10 @@ def investigate(store, transaction: dict, artifact: dict | None, request) -> dic
     timestamp = transaction["timestamp"]
     store.audit(investigation_id, transaction["transaction_id"], "workflow_stage", {"stage": "validate_request", "status": "completed"})
     review_threshold = request.review_threshold if request.review_threshold is not None else (float(artifact["decision_threshold"]) if artifact is not None else 0.5)
-    registry = build_tool_registry(store, artifact, review_threshold=review_threshold)
+    registry = build_tool_registry(
+        store, artifact, review_threshold=review_threshold,
+        on_event=lambda event: store.audit(investigation_id, transaction["transaction_id"], "tool_invocation", event),
+    )
     stage_start = time.perf_counter()
     transaction_data = registry.call("get_transaction", {"transaction_id": transaction["transaction_id"]})
     history = registry.call("get_feature_history", {"transaction_id": transaction["transaction_id"]})
@@ -134,19 +138,28 @@ def investigate(store, transaction: dict, artifact: dict | None, request) -> dic
     sender_records = [row for row in history if row["sender_id"] == transaction["sender_id"]]
     pair_records = [row for row in history if row["sender_id"] == transaction["sender_id"] and row["receiver_id"] == transaction["receiver_id"]]
     store.audit(investigation_id, transaction["transaction_id"], "workflow_stage", {"stage": "compute_features", "status": "completed", "duration_ms": (time.perf_counter() - stage_start) * 1000})
+    has_amount_baseline = len(sender_30_records) >= 2 and deviation["sender_amount_std_30d"] > 0
     evidence = [
         {"evidence_id": "E-01", "tool": "get_transaction", "statement": f"Synthetic transaction amount is {transaction_data['amount']:.2f} {transaction_data['payment_currency']}.", "numeric_value": float(transaction_data["amount"]), "source_transaction_ids": [transaction_data["transaction_id"]], "tool_call_id": "TC-01", "source_call_id": "TC-01", "claim_key": "transaction_amount"},
         {"evidence_id": "E-02", "tool": "get_transaction_velocity", "statement": f"{velocity['sender_txn_count_24h']} prior sender transactions in the preceding 24 hours.", "numeric_value": int(velocity["sender_txn_count_24h"]), "source_transaction_ids": [row["transaction_id"] for row in sender_24_records], "tool_call_id": "TC-03", "source_call_id": "TC-02", "claim_key": "sender_velocity_24h"},
-        {"evidence_id": "E-03", "tool": "calculate_statistical_deviation", "statement": "Sender amount z-score against the prior 30-day history is unavailable." if deviation["sender_amount_std_30d"] == 0 else f"Sender amount z-score against prior 30-day history is {deviation['sender_amount_zscore']:.3f}.", "numeric_value": float(deviation["sender_amount_zscore"]), "source_transaction_ids": [row["transaction_id"] for row in sender_30_records], "tool_call_id": "TC-04", "source_call_id": "TC-02", "claim_key": "sender_amount_zscore"},
+        {"evidence_id": "E-03", "tool": "calculate_statistical_deviation", "statement": f"Sender amount z-score against the prior 30-day history is {deviation['sender_amount_zscore']:.3f} across {len(sender_30_records)} comparable transactions." if has_amount_baseline else f"Sender amount comparison unavailable: not assessable from {len(sender_30_records)} comparable prior transactions; at least two with positive variance are required.", "numeric_value": float(deviation["sender_amount_zscore"]), "source_transaction_ids": [row["transaction_id"] for row in sender_30_records], "tool_call_id": "TC-04", "source_call_id": "TC-02", "claim_key": "sender_amount_zscore"},
         {"evidence_id": "E-04", "tool": "get_network_risk_features", "statement": f"Prior sender out-degree is {network['sender_out_degree']}.", "numeric_value": int(network["sender_out_degree"]), "source_transaction_ids": [row["transaction_id"] for row in sender_records], "tool_call_id": "TC-05", "source_call_id": "TC-02", "claim_key": "sender_out_degree"},
         {"evidence_id": "E-05", "tool": "get_network_risk_features", "statement": f"Historical transaction count for this sender-receiver pair is {network['pair_transaction_count']}.", "numeric_value": int(network["pair_transaction_count"]), "source_transaction_ids": [row["transaction_id"] for row in pair_records], "tool_call_id": "TC-05", "source_call_id": "TC-02", "claim_key": "pair_transaction_count"},
     ]
     if vector["sender_txn_count_24h"] == 0:
         evidence[1]["source_transaction_ids"] = []
     stage_start = time.perf_counter()
-    score_result = registry.call("get_model_prediction", {"feature_vector": vector})
-    probability, inference_ms, model_version = score_result["probability"], score_result["latency_ms"], score_result["model_version"]
-    explanations = registry.call("compute_shap_contributions", {"feature_vector": vector})
+    score_failure = False
+    try:
+        score_result = registry.call("get_model_prediction", {"feature_vector": vector})
+        probability, inference_ms, model_version = score_result["probability"], score_result["latency_ms"], score_result["model_version"]
+    except Exception:
+        score_failure = True
+        probability, inference_ms, model_version = None, 0.0, None
+    try:
+        explanations = registry.call("compute_shap_contributions", {"feature_vector": vector}) if probability is not None else None
+    except Exception:
+        explanations = None
     action, policy = registry.call("evaluate_risk_policy", {
         "probability": probability, "threshold": review_threshold,
         "false_positive_cost": request.false_positive_cost,
@@ -170,14 +183,17 @@ def investigate(store, transaction: dict, artifact: dict | None, request) -> dic
         action = "insufficient_evidence"
         policy = {"policy": "unavailable_without_model_probability", "threshold": review_threshold}
         explanation_status = "unavailable"
-        missing = ["A trusted, compatible trained model artifact is not installed.", "No adjudicated labels or independent fraud evidence are available in the synthetic demo."]
+        missing = (["Model scoring failed; no probability was produced."] if score_failure else ["A trusted, compatible trained model artifact is not installed."])
+        missing.append("No adjudicated labels or independent fraud evidence are available in the synthetic demo.")
         uncertainties = ["The deterministic indicators are screening signals, not a suspicious-activity probability.", "No conclusion about laundering, fraud, or intent can be made without an appropriate validated model and human review."]
         rationale = "The trained model artifact is unavailable, so no probability or model attribution was generated. The synthetic history can be inspected, but evidence is insufficient for a model-based risk recommendation."
     counter_evidence = []
     if vector["sender_txn_count_24h"] < 5:
         counter_evidence.append("Observed sender velocity is below the demo investigation rule of five prior transactions in 24 hours.")
-    if vector["sender_amount_zscore"] <= 1:
-        counter_evidence.append("Observed amount is not more than one standard deviation above the sender's prior 30-day mean, where history permits comparison.")
+    if has_amount_baseline and vector["sender_amount_zscore"] <= 1:
+        counter_evidence.append(f"Observed amount is within one standard deviation of the prior same-currency 30-day mean ({len(sender_30_records)} comparable transactions).")
+    elif not has_amount_baseline:
+        missing.append(f"Amount typicality is not assessable: only {len(sender_30_records)} comparable prior same-currency transactions; at least two with positive variance are required.")
     report = InvestigationReport(
         investigation_id=investigation_id, transaction_id=transaction["transaction_id"], created_at=created,
         data_mode="synthetic_demo" if transaction["source"] == "simulator" else transaction["source"],
@@ -205,8 +221,6 @@ def investigate(store, transaction: dict, artifact: dict | None, request) -> dic
             store.audit(investigation_id, transaction["transaction_id"], "llm_fallback", {"error_type": type(error).__name__})
     stage_start = time.perf_counter()
     store.audit(investigation_id, transaction["transaction_id"], "workflow_stage", {"stage": "evaluate_policy", "status": "completed", "recommendation": action})
-    for call in registry.trace:
-        store.audit(investigation_id, transaction["transaction_id"], "tool_invocation", call)
     validate_report(report, store)
     store.audit(investigation_id, transaction["transaction_id"], "workflow_stage", {"stage": "validate_report", "status": "completed", "duration_ms": (time.perf_counter() - stage_start) * 1000})
     store.save_investigation(report)

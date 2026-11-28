@@ -52,6 +52,7 @@ const pageNames = {
   overview: "Overview",
   transactions: "Transactions",
   cases: "Case inbox",
+  payments: "Payment events",
   policy: "Policy lab",
   monitoring: "System health",
   research: "Research foundation",
@@ -60,6 +61,12 @@ const state = {
   page: "overview",
   transactions: [],
   cases: [],
+  caseTotal: 0,
+  paymentOwner: false,
+  payments: [],
+  paymentEvents: {},
+  selectedPayment: "",
+  paymentError: "",
   metrics: {},
   meta: null,
   drift: null,
@@ -394,7 +401,7 @@ function renderCases() {
       "Evidence, decisions, and context — kept together.",
       `<button class="button" data-nav="transactions">${icon("plus")}Investigate a transaction</button>`,
     ) +
-    `<div class="stats-grid">${stat("Saved investigations", number(state.metrics.investigation_count), "Persisted evidence reports", "briefcase")}${stat("Awaiting review", number(state.metrics.open_cases), "Ready for an analyst decision", "clock")}${stat("Reviewed", number(state.metrics.reviewed_cases), "Includes escalated cases", "check")}${stat("Escalated", number(state.metrics.escalated_cases), "Flagged for further investigation", "shield")}</div><article class="card table-card"><div class="table-heading"><h2>All investigations <span class="count-chip">${rows.length}</span></h2></div><div class="toolbar"><div class="search-input"><span data-icon="search"></span><label for="case-search" class="screen-reader">Search cases</label><input id="case-search" type="search" placeholder="Search cases or analyst notes…" value="${esc(state.caseQuery)}"></div><select id="case-filter" aria-label="Filter cases">${[
+    `<div class="stats-grid">${stat("Saved investigations", number(state.metrics.investigation_count), "Persisted evidence reports", "briefcase")}${stat("Awaiting review", number(state.metrics.open_cases), "Ready for an analyst decision", "clock")}${stat("Reviewed", number(state.metrics.reviewed_cases), "Includes escalated cases", "check")}${stat("Escalated", number(state.metrics.escalated_cases), "Flagged for further investigation", "shield")}</div><article class="card table-card"><div class="table-heading"><h2>Latest ${number(Math.min(500, state.caseTotal))} investigations <span class="count-chip">${rows.length}</span></h2></div><p class="card-foot">Showing the newest 500 of ${number(state.caseTotal)} cases. Search and filters apply to this recent window; older cases may not appear.</p><div class="toolbar"><div class="search-input"><span data-icon="search"></span><label for="case-search" class="screen-reader">Search cases</label><input id="case-search" type="search" placeholder="Search cases or analyst notes…" value="${esc(state.caseQuery)}"></div><select id="case-filter" aria-label="Filter cases">${[
       ["all", "All cases"],
       ["open", "Awaiting review"],
       ["reviewed", "Reviewed"],
@@ -417,6 +424,59 @@ function renderCases() {
       `<tr><td colspan="6">${empty("No cases here yet", "Open a transaction to start an investigation, or change your search.")}</td></tr>`
     }</tbody></table></div><div class="table-pagination"><span>${number(rows.length)} matching cases · latest ${state.cases.length} loaded</span><div class="pagination-buttons"><button class="icon-button" data-case-page="-1" ${state.casePage === 1 ? "disabled" : ""} aria-label="Previous cases">${icon("left")}</button><span>${state.casePage} / ${maxPage}</span><button class="icon-button" data-case-page="1" ${state.casePage === maxPage ? "disabled" : ""} aria-label="Next cases">${icon("chevron")}</button></div></div></article>`
   );
+}
+function renderPayments() {
+  const access = state.paymentOwner
+    ? `<button class="button" data-action="payment-logout">${icon("plus")}Lock owner view</button>`
+    : "";
+  const login = !state.paymentOwner
+    ? `<form id="payment-owner-form" class="card padded form-grid"><label class="field full">Owner read token<input name="token" type="password" required autocomplete="current-password" aria-describedby="payment-token-help"></label><p class="field full" id="payment-token-help">Enter the server-side Test Mode read token from your local .env. The token is submitted once to establish an eight-hour HTTP-only owner session and is not saved in browser storage.</p><button class="button primary" type="submit">Unlock payment view</button></form>`
+    : "";
+  const list = state.paymentOwner
+    ? `<article class="card table-card"><div class="table-heading"><h2>Received Test Mode payments <span class="count-chip">${state.payments.length}</span></h2><button class="button" data-action="payments-refresh">${icon("refresh")}Refresh</button></div>${state.paymentError ? `<div class="assumption" role="status">${esc(state.paymentError)}</div>` : ""}<div class="table-scroll"><table><thead><tr><th>Payment / order</th><th>Status</th><th>Amount</th><th>Method</th><th>Last event / received</th><th>Deliveries</th></tr></thead><tbody>${state.payments.map((p) => `<tr><td><button class="txn-link" data-payment="${esc(p.payment_id)}">${esc(p.payment_id)}</button><span class="cell-secondary">${esc(p.order_id || "No order ID")}</span></td><td>${badge(label(p.payment_status), p.payment_status === "captured" ? "green" : p.payment_status === "failed" ? "red" : "amber")}</td><td>${number(p.amount_subunits)} ${esc(p.currency)} subunits</td><td>${esc(p.payment_method || "Unavailable")}</td><td>${esc(dateTime(p.latest_event_created_at))}<span class="cell-secondary">received ${esc(dateTime(p.latest_received_at))}</span></td><td>${number(p.delivery_attempt_count)} deliveries · ${number(p.event_count)} unique events</td></tr>`).join("") || `<tr><td colspan="6">${empty("No payment events received", "Configure a Razorpay Test Mode webhook to send signed events to this app.")}</td></tr>`}</tbody></table></div></article>`
+    : "";
+  const selected = state.selectedPayment
+    ? `<article class="card padded"><div class="card-head"><div><h2>Event timeline · ${esc(state.selectedPayment)}</h2><p>Receipt order may differ from provider event order. Only supported lifecycle events advance the snapshot.</p></div></div>${(state.paymentEvents[state.selectedPayment] || []).map((e) => `<div class="review-saved"><strong>${esc(e.event_type)}</strong> · ${badge(label(e.processing_outcome))}<br>Created ${esc(dateTime(e.event_created_at))} · received ${esc(dateTime(e.received_at))}<br>${number(e.amount_subunits)} ${esc(e.currency)} subunits · ${esc(e.payment_status)}<br>Event ID ${esc(e.provider_event_id)}</div>`).join("") || `<p>No event history loaded.</p>`}<p class="assumption">AML model scoring is unsupported for these processor payloads: sender/receiver account identity, bank location history and compatible historical features are absent. This view records payment lifecycle only.</p></article>`
+    : "";
+  return heading("Payment events", "Razorpay Test Mode lifecycle intake · no payment action or AML probability", access) + `<div class="assumption">This owner-only view reads the isolated processor event store. Duplicate deliveries are counted separately; unknown events and inconsistent payment fields are recorded but do not advance the lifecycle snapshot. Amounts remain provider currency subunits.</div>${login}${list}${selected}`;
+}
+async function unlockPaymentView(event) {
+  event.preventDefault();
+  const form = event.target;
+  const input = form.elements.token;
+  const token = input.value;
+  try {
+    await post("/api/v1/payments/session", { token });
+    input.value = "";
+    state.paymentOwner = true;
+    await loadPaymentList();
+  } catch (error) {
+    input.value = "";
+    state.paymentError = error.message;
+  }
+  renderPage();
+}
+
+async function loadPaymentList() {
+  try {
+    const response = await api("/api/v1/payments?limit=500");
+    state.payments = response.items;
+    state.paymentError = "";
+  } catch (error) {
+    state.paymentError = error.message;
+  }
+  renderPage();
+}
+
+async function openPayment(paymentId) {
+  state.selectedPayment = paymentId;
+  try {
+    const response = await api(`/api/v1/payments/${encodeURIComponent(paymentId)}/events`);
+    state.paymentEvents[paymentId] = response.items;
+  } catch (error) {
+    state.paymentError = error.message;
+  }
+  renderPage();
 }
 function renderPolicy() {
   const draft = state.policyDraft || {
@@ -516,6 +576,7 @@ function renderPage() {
         streamControls(),
       ) + renderTransactionTable(),
     cases: renderCases,
+    payments: renderPayments,
     policy: renderPolicy,
     monitoring: renderMonitoring,
     research: renderResearch,
@@ -555,7 +616,7 @@ async function refresh({ initial = false, notify = false } = {}) {
   state.refreshing = true;
   $("refresh").disabled = true;
   try {
-    const [tx, cases, metrics, meta, simulation, drift] = await Promise.all([
+    const results = await Promise.allSettled([
       api("/api/v1/transactions?limit=500"),
       api("/api/v1/investigations?limit=500"),
       api("/api/v1/monitoring/metrics"),
@@ -563,20 +624,31 @@ async function refresh({ initial = false, notify = false } = {}) {
       api("/api/v1/simulation/status"),
       api("/api/v1/monitoring/drift"),
     ]);
-    state.transactions = tx.items;
-    state.total = tx.total ?? tx.count;
-    state.cases = cases.items;
-    state.metrics = metrics;
-    state.meta = meta;
-    state.simulation = simulation;
-    state.drift = drift;
+    const names = ["transactions", "investigations", "metrics", "model metadata", "simulation status", "drift"];
+    const failures = results.flatMap((result, index) => result.status === "rejected" ? [`${names[index]}: ${result.reason.message}`] : []);
+    const [tx, cases, metrics, meta, simulation, drift] = results.map((result) => result.status === "fulfilled" ? result.value : null);
+    if (tx) {
+      state.transactions = tx.items;
+      state.total = tx.total ?? tx.count;
+    }
+    if (cases) {
+      state.cases = cases.items;
+      state.caseTotal = cases.total ?? cases.count;
+    }
+    if (metrics) state.metrics = metrics;
+    if (meta) state.meta = meta;
+    if (simulation) state.simulation = simulation;
+    if (drift) state.drift = drift;
     state.lastUpdated = new Date();
-    $("connection-banner").hidden = true;
+    $("connection-banner").textContent = failures.length
+      ? `Some panels could not refresh (${failures.join("; ")}). Showing the last available data for those panels.`
+      : "";
+    $("connection-banner").hidden = failures.length === 0;
     if (state.page === "policy") savePolicyDraft();
     renderPage();
     $("last-updated").textContent =
       `Updated ${state.lastUpdated.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} · ${state.transactions.length} recent transactions loaded`;
-    if (notify) toast("Workspace refreshed.");
+    if (notify) toast(failures.length ? "Workspace refreshed with some panels using prior data." : "Workspace refreshed.");
   } catch (error) {
     $("connection-banner").textContent =
       `Could not refresh: ${error.message} ${state.lastUpdated ? "Showing the last successfully loaded data." : ""}`;
@@ -750,7 +822,7 @@ function renderDrawer() {
 function renderEvidence(r) {
   const citations = r.cited_evidence_ids || [];
   const ai = r.narrative_summary
-    ? `<div class="ai-summary"><h3>${icon("spark")} AI-assisted summary</h3><p>${esc(r.narrative_summary)}</p><div>${citations.map((id) => `<button class="source-id" data-evidence="${esc(id)}">${esc(id)}</button>`).join("")}</div><p>Generated narrative · inspect the cited evidence.</p></div>`
+    ? `<div class="ai-summary"><h3>${icon("spark")} AI-selected evidence</h3>${r.narrative_summary.split("\n").map((line) => `<p>${esc(line)}</p>`).join("")}<div>${citations.map((id) => `<button class="source-id" data-evidence="${esc(id)}">${esc(id)}</button>`).join("")}</div><p>The model selects evidence IDs. RiskLens renders the statements directly from the verified case record.</p></div>`
     : "";
   const shap = r.contributions?.length
     ? `<section class="drawer-section"><h3>${icon("chart")}Local model attribution</h3>${r.contributions
@@ -1122,6 +1194,10 @@ document.addEventListener("click", async (event) => {
     await openCase(target.dataset.case);
     return;
   }
+  if (target.dataset.payment) {
+    await openPayment(target.dataset.payment);
+    return;
+  }
   if (target.dataset.retryTransaction) {
     await openTransaction(target.dataset.retryTransaction);
     return;
@@ -1191,6 +1267,15 @@ document.addEventListener("click", async (event) => {
   const action = target.dataset.action;
   if (action === "refresh")
     await refresh({ initial: !state.meta, notify: true });
+  if (action === "payments-refresh") await loadPaymentList();
+  if (action === "payment-logout") {
+    await fetch("/api/v1/payments/session", { method: "DELETE" });
+    state.paymentOwner = false;
+    state.payments = [];
+    state.paymentEvents = {};
+    state.selectedPayment = "";
+    renderPage();
+  }
   if (action === "export") exportCsv();
   if (action === "clear-filters") {
     state.query = "";
@@ -1234,6 +1319,7 @@ document.addEventListener("click", async (event) => {
 document.addEventListener("submit", (event) => {
   if (event.target.id === "review-form") saveReview(event);
   if (event.target.id === "policy-form") submitPolicy(event);
+  if (event.target.id === "payment-owner-form") unlockPaymentView(event);
 });
 $("refresh").addEventListener("click", () =>
   refresh({ initial: !state.meta, notify: true }),
