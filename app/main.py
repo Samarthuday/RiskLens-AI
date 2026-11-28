@@ -319,11 +319,20 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         limit: int = Query(100, ge=1, le=500),
         offset: int = Query(0, ge=0),
         q: str | None = Query(None, max_length=128),
+        status: str = Query("all", pattern="^(all|uninvestigated|open|reviewed|escalated|insufficient_evidence)$"),
+        model_band: str = Query("all", pattern="^(all|unscored|low|medium|high|critical)$"),
+        disposition: str = Query("all", pattern="^(all|unreviewed|accepted|dismissed|escalated)$"),
+        currency: str | None = Query(None, min_length=3, max_length=3),
+        payment: str | None = Query(None, max_length=32),
+        sort: str = Query("timestamp", pattern="^(timestamp|amount|risk|case_age|review_state)$"),
+        direction: str = Query("desc", pattern="^(asc|desc)$"),
     ):
-        rows, total = store.search_transactions(limit, offset, q)
+        rows, total = store.search_transactions(limit, offset, q, status, model_band, disposition,
+                                                currency, payment, sort, direction)
         return {"items": [_public_transaction(row) for row in rows], "count": len(rows), "total": total,
                 "offset": offset, "limit": limit,
-                "scope": "Search covers all stored transactions before pagination."}
+                "facets": store.transaction_facets(),
+                "scope": "Search, queue filters and sorting cover all stored transactions before pagination."}
 
     @app.get("/api/v1/transactions/{transaction_id}")
     async def get_transaction(transaction_id: str):
@@ -599,7 +608,16 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         records = active_simulator.reset(scenario, count)
         saved = [store.add_transaction(record.model_dump(mode="python")) for record in records]
         store.audit(None, None, "demo_simulation_seeded", {"scenario": scenario, "count": len(saved), "seed": settings.demo_seed, "removed": removed})
-        return {"status": active_simulator.status(), "inserted": len(saved), "scenario": scenario, "synthetic": True}
+        focus_index = 30 if scenario == "burst" and count > 30 else 35 if scenario in {"explainable", "insufficient_history"} and count > 35 else count - 1
+        objectives = {
+            "burst": "Inspect elevated same-currency sender velocity and short interarrival times.",
+            "routine": "Review routine synthetic activity and the historical context available for it.",
+            "explainable": "Compare repeated, stable activity with variation and explicit counter-evidence.",
+            "insufficient_history": "Inspect missing prior history, unavailable comparisons, and evidence-based abstention.",
+        }
+        return {"status": active_simulator.status(), "inserted": len(saved), "scenario": scenario, "synthetic": True,
+                "focus_transaction_id": records[focus_index].transaction_id,
+                "learning_objective": objectives[scenario]}
 
     @app.post("/api/v1/simulation/start")
     async def simulation_start():

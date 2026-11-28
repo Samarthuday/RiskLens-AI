@@ -205,17 +205,66 @@ class Store:
             """, (limit,)).fetchall()
         return [dict(row) for row in rows]
 
-    def search_transactions(self, limit: int = 100, offset: int = 0,
-                            query: str | None = None) -> tuple[list[dict[str, Any]], int]:
-        """Search the full transaction store before paging; unlike the dashboard cache, this can find older records."""
-        where = ""
-        params: tuple[Any, ...] = ()
+    def search_transactions(self, limit: int = 100, offset: int = 0, query: str | None = None,
+                            status: str = "all", model_band: str = "all", disposition: str = "all",
+                            currency: str | None = None, payment_type: str | None = None,
+                            sort: str = "timestamp", direction: str = "desc") -> tuple[list[dict[str, Any]], int]:
+        """Apply queue search and filters against the full store before stable server-side sorting and paging."""
+        predicates: list[str] = []
+        params: list[Any] = []
         if query and query.strip():
             pattern = f"%{query.strip()}%"
-            where = " WHERE t.transaction_id LIKE ? OR t.sender_id LIKE ? OR t.receiver_id LIKE ? OR t.payment_type LIKE ?"
-            params = (pattern, pattern, pattern, pattern)
+            predicates.append("(t.transaction_id LIKE ? OR t.sender_id LIKE ? OR t.receiver_id LIKE ? OR t.payment_type LIKE ?)")
+            params.extend((pattern, pattern, pattern, pattern))
+        status_predicates = {
+            "uninvestigated": "i.investigation_id IS NULL",
+            "open": "json_extract(i.report_json, '$.status')='open'",
+            "reviewed": "json_extract(i.report_json, '$.status')='reviewed'",
+            "escalated": "json_extract(i.report_json, '$.review_decision')='escalated'",
+            "insufficient_evidence": "json_extract(i.report_json, '$.recommended_action')='insufficient_evidence'",
+        }
+        if status in status_predicates:
+            predicates.append(status_predicates[status])
+        disposition_predicates = {
+            "unreviewed": "json_extract(i.report_json, '$.review_decision') IS NULL",
+            "accepted": "json_extract(i.report_json, '$.review_decision')='accepted'",
+            "dismissed": "json_extract(i.report_json, '$.review_decision')='dismissed'",
+            "escalated": "json_extract(i.report_json, '$.review_decision')='escalated'",
+        }
+        if disposition in disposition_predicates:
+            predicates.append(disposition_predicates[disposition])
+        band_predicates = {
+            "unscored": "p.probability IS NULL",
+            "low": "p.probability >= 0 AND p.probability < 0.05",
+            "medium": "p.probability >= 0.05 AND p.probability < 0.2",
+            "high": "p.probability >= 0.2 AND p.probability < 0.5",
+            "critical": "p.probability >= 0.5",
+        }
+        if model_band in band_predicates:
+            predicates.append(band_predicates[model_band])
+        if currency:
+            predicates.append("t.payment_currency=?")
+            params.append(currency.upper())
+        if payment_type:
+            predicates.append("t.payment_type=?")
+            params.append(payment_type)
+        where = " WHERE " + " AND ".join(predicates) if predicates else ""
+        joins = """
+            FROM transactions t
+            LEFT JOIN predictions p ON p.prediction_id=(SELECT prediction_id FROM predictions WHERE transaction_id=t.transaction_id ORDER BY prediction_id DESC LIMIT 1)
+            LEFT JOIN investigations i ON i.investigation_id=(SELECT investigation_id FROM investigations WHERE transaction_id=t.transaction_id ORDER BY created_at DESC, investigation_id DESC LIMIT 1)
+        """
+        order_by = {
+            "timestamp": "t.timestamp",
+            "amount": "t.amount",
+            "risk": "p.probability",
+            "case_age": "i.created_at",
+            "review_state": "CASE WHEN json_extract(i.report_json, '$.review_decision')='escalated' THEN 3 WHEN json_extract(i.report_json, '$.status')='open' THEN 2 WHEN json_extract(i.report_json, '$.status')='reviewed' THEN 1 ELSE 0 END",
+        }[sort]
+        order = "ASC" if direction == "asc" else "DESC"
+        nulls_last = "(p.probability IS NULL) ASC," if sort == "risk" else "(i.created_at IS NULL) ASC," if sort == "case_age" else ""
         with self.connect() as db:
-            total = db.execute("SELECT COUNT(*) FROM transactions t" + where, params).fetchone()[0]
+            total = db.execute("SELECT COUNT(*) " + joins + where, params).fetchone()[0]
             rows = db.execute("""
                 SELECT t.*, p.probability AS model_probability, p.model_version AS scored_model_version,
                        p.created_at AS scored_at, i.investigation_id,
@@ -224,12 +273,15 @@ class Store:
                        json_extract(i.report_json, '$.review_decision') AS review_decision,
                        json_extract(i.report_json, '$.recommended_action') AS recommended_action,
                        p.probability AS latest_probability
-                FROM transactions t
-                LEFT JOIN predictions p ON p.prediction_id=(SELECT prediction_id FROM predictions WHERE transaction_id=t.transaction_id ORDER BY prediction_id DESC LIMIT 1)
-                LEFT JOIN investigations i ON i.investigation_id=(SELECT investigation_id FROM investigations WHERE transaction_id=t.transaction_id ORDER BY created_at DESC, investigation_id DESC LIMIT 1)
-            """ + where + " ORDER BY t.timestamp DESC,t.transaction_id DESC LIMIT ? OFFSET ?",
+            """ + joins + where + f" ORDER BY {nulls_last}{order_by} {order},t.transaction_id ASC LIMIT ? OFFSET ?",
                 (*params, limit, offset)).fetchall()
         return [dict(row) for row in rows], total
+
+    def transaction_facets(self) -> dict[str, list[str]]:
+        with self.connect() as db:
+            currencies = [row[0] for row in db.execute("SELECT DISTINCT payment_currency FROM transactions ORDER BY payment_currency")]
+            payment_types = [row[0] for row in db.execute("SELECT DISTINCT payment_type FROM transactions ORDER BY payment_type")]
+        return {"currencies": currencies, "payment_types": payment_types}
 
     def transaction_history(self, transaction: dict[str, Any], limit: int) -> tuple[list[dict[str, Any]], int]:
         """Return bounded, strictly earlier activity for either party."""

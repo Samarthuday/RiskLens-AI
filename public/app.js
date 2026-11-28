@@ -60,10 +60,12 @@ const pageNames = {
 const state = {
   page: "overview",
   transactions: [],
+  transactionFacets: { currencies: [], payment_types: [] },
   cases: [],
   caseTotal: 0,
   paymentOwner: false,
   paymentSessionChecked: false,
+  guidedObjective: "",
   assistantResponse: null,
   assistantPending: "",
   payments: [],
@@ -206,12 +208,17 @@ function latestCase(transactionId) {
 }
 function attentionReason(transaction) {
   const c = latestCase(transaction.transaction_id) || transaction;
+  const reviewState = c?.review_decision || transaction.review_decision;
+  const caseState = c?.status || c?.case_status || transaction.case_status;
+  const recommendation = c?.recommended_action || transaction.recommended_action;
+  if (reviewState === "escalated") return "Analyst escalated · follow-up needed";
+  if (recommendation === "insufficient_evidence") return "Insufficient evidence · abstain";
+  if ((c?.missing_information?.length || 0) > 0) return "Evidence gap · review missing information";
+  if (caseState === "open") return "Investigation open · awaiting analyst disposition";
+  if (Number.isFinite(transaction.model_probability) && transaction.model_probability >= 0.2)
+    return "Demonstration model band · inspect evidence";
   if (transaction.model_probability === null || transaction.model_probability === undefined)
     return "Unscored · no model result";
-  if (c?.review_decision === "escalated") return "Analyst escalated · follow-up needed";
-  if ((c?.status || c?.case_status) === "open") return "Investigation open · awaiting analyst disposition";
-  if (c?.recommended_action === "insufficient_evidence") return "Insufficient evidence · abstain";
-  if (transaction.model_probability >= 0.2) return "Demonstration model band · inspect evidence";
   return "No active review disposition";
 }
 function empty(title, description, action = "") {
@@ -237,7 +244,7 @@ function renderOverview() {
       streamControls(),
     ) +
     `<div class="stats-grid">${stat("Transactions stored", number(m.transaction_count), `${number(state.transactions.length)} in the recent activity window`, "arrows")}${stat("Open investigations", number(m.open_cases), "Cases awaiting an analyst decision", "briefcase")}${stat("Reviews completed", number(reviewed), totalCases ? `<strong>${Math.round((reviewed / totalCases) * 100)}%</strong> of saved investigations` : "Create a case to begin reviewing", "check")}${stat("Model coverage", m.unique_transactions_scored ? `${Math.round((m.unique_transactions_scored / Math.max(m.transaction_count, 1)) * 100)}%` : "—", state.meta?.runtime_model_loaded ? `${number(m.unique_transactions_scored)} unique transactions scored` : "Evidence mode · model not installed", "shield")}</div>` +
-    `<article class="card padded guided-card"><div><div class="eyebrow">FIRST-TIME WALKTHROUGH</div><h2>Explore a guided investigation</h2><p>Load a reproducible synthetic scenario, inspect the newest transaction, review its evidence and save an analyst disposition. The workflow uses ${state.meta?.runtime_model_loaded ? "the installed model plus evidence" : "evidence-only mode"}; it never invents a probability.</p><p class="view-note">Selected: ${esc(document.getElementById("scenario-select")?.selectedOptions?.[0]?.textContent || state.simulation.scenario)}</p></div><button class="button primary" data-action="guided-investigation">${icon("spark")}Start investigation</button></article>` +
+    `<article class="card padded guided-card"><div><div class="eyebrow">FIRST-TIME WALKTHROUGH</div><h2>Explore a guided investigation</h2><p>Load a reproducible synthetic scenario, inspect its intended focus transaction, review evidence and save an analyst disposition. The workflow uses ${state.meta?.runtime_model_loaded ? "the installed model plus evidence" : "evidence-only mode"}; it never invents a probability.</p><p class="view-note">Selected: ${esc(document.getElementById("scenario-select")?.selectedOptions?.[0]?.textContent || state.simulation.scenario)}${state.guidedObjective ? ` · ${esc(state.guidedObjective)}` : ""}</p></div><button class="button primary" data-action="guided-investigation">${icon("spark")}Start investigation</button></article>` +
     `<div class="chart-grid">${renderVolumeChart()}${renderReviewChart()}</div>` +
     renderTransactionTable(true) +
     `<div class="bottom-grid"><article class="card"><div class="card-head"><div><h2>Recent investigations</h2><p>Your latest saved cases and analyst decisions</p></div><button class="link-button" data-nav="cases">View inbox ${icon("chevron")}</button></div><div class="activity-list">${
@@ -260,7 +267,9 @@ function currencyOptions(selected = "all", all = true) {
     return `<option value="USD">USD</option>`;
   return (
     (all ? `<option value="all">All currencies</option>` : "") +
-    [...new Set(state.transactions.map((t) => t.payment_currency))]
+    [...new Set(all && state.transactionFacets.currencies.length
+      ? state.transactionFacets.currencies
+      : state.transactions.map((t) => t.payment_currency))]
       .sort()
       .map(
         (c) =>
@@ -379,18 +388,17 @@ function filteredTransactions() {
 function renderTransactionTable(compact = false) {
   const rows = filteredTransactions(),
     pageSize = compact ? 6 : 12,
-    maxPage = Math.max(1, Math.ceil(rows.length / pageSize));
+    resultCount = compact ? rows.length : state.total,
+    maxPage = Math.max(1, Math.ceil(resultCount / pageSize));
   state.tablePage = Math.min(state.tablePage, maxPage);
-  const displayed = rows.slice(
-    (state.tablePage - 1) * pageSize,
-    state.tablePage * pageSize,
-  );
-  return `<article class="card table-card"><div class="table-heading"><h2>${compact ? "Recent transactions" : "Transaction queue"}<span class="count-chip">${number(rows.length)}</span></h2><button class="${compact ? "link-button" : "button"}" ${compact ? 'data-nav="transactions"' : 'data-action="export"'}>${compact ? `View all ${icon("chevron")}` : `${icon("download")} Export CSV`}</button></div><div class="toolbar"><div class="search-input"><span data-icon="search"></span><label class="screen-reader" for="transaction-search">Search ID, sender, receiver across all stored transactions</label><input id="transaction-search" type="search" placeholder="Search all stored transactions…" value="${esc(state.query)}" autocomplete="off"></div><select id="filter-status" aria-label="Filter by case status">${[
+  const displayed = compact ? rows.slice((state.tablePage - 1) * pageSize, state.tablePage * pageSize) : rows;
+  return `<article class="card table-card"><div class="table-heading"><h2>${compact ? "Recent transactions" : "Transaction queue"}<span class="count-chip">${number(resultCount)}</span></h2><button class="${compact ? "link-button" : "button"}" ${compact ? 'data-nav="transactions"' : 'data-action="export"'}>${compact ? `View all ${icon("chevron")}` : `${icon("download")} Export CSV`}</button></div><div class="toolbar"><div class="search-input"><span data-icon="search"></span><label class="screen-reader" for="transaction-search">Search ID, sender, receiver across all stored transactions</label><input id="transaction-search" type="search" placeholder="Search all stored transactions…" value="${esc(state.query)}" autocomplete="off"></div><select id="filter-status" aria-label="Filter by case status">${[
     ["all", "All statuses"],
     ["uninvestigated", "Not investigated"],
     ["open", "Awaiting review"],
     ["reviewed", "Reviewed"],
     ["escalated", "Escalated"],
+    ["insufficient_evidence", "Insufficient evidence"],
   ]
     .map(
       ([v, l]) =>
@@ -401,7 +409,9 @@ function renderTransactionTable(compact = false) {
     )}</select><select id="filter-model-band" aria-label="Filter by model band">${[["all", "All model bands"], ["unscored", "Unscored"], ["low", "Low (<5%)"], ["medium", "Medium (5–20%)"], ["high", "High (20–50%)"], ["critical", "Critical (≥50%)"]].map(([v, l]) => `<option value="${v}" ${state.modelBand === v ? "selected" : ""}>${l}</option>`).join("")}</select><select id="filter-disposition" aria-label="Filter by analyst disposition">${[["all", "All dispositions"], ["unreviewed", "No disposition"], ["accepted", "Accepted"], ["dismissed", "Dismissed"], ["escalated", "Escalated"]].map(([v, l]) => `<option value="${v}" ${state.disposition === v ? "selected" : ""}>${l}</option>`).join("")}</select><select id="filter-currency" aria-label="Filter by currency">${currencyOptions(state.currency)}</select>${
     !compact
       ? `<select id="filter-payment" aria-label="Filter by payment method"><option value="all">All methods</option>${[
-          ...new Set(state.transactions.map((t) => t.payment_type)),
+          ...new Set(state.transactionFacets.payment_types.length
+            ? state.transactionFacets.payment_types
+            : state.transactions.map((t) => t.payment_type)),
         ]
           .sort()
           .map(
@@ -410,7 +420,7 @@ function renderTransactionTable(compact = false) {
           )
           .join("")}</select>`
       : ""
-  }</div><div class="table-scroll"><table><thead><tr><th scope="col">Transaction ID</th><th scope="col"><button data-sort="timestamp">Event time ${icon("sort")}</button></th><th scope="col">Sender / Receiver</th><th scope="col"><button data-sort="amount">Amount ${icon("sort")}</button></th><th scope="col"><button data-sort="risk">Model probability ${icon("sort")}</button></th><th scope="col"><button data-sort="case_age">Case age ${icon("sort")}</button></th><th scope="col"><button data-sort="review_state">Review state ${icon("sort")}</button></th><th scope="col">Reason for attention</th><th scope="col"><span class="screen-reader">Actions</span></th></tr></thead><tbody>${displayed.map((t) => `<tr><td><button class="txn-link" data-transaction="${esc(t.transaction_id)}">${esc(t.transaction_id)}</button><span class="cell-secondary">${esc(t.payment_type)}</span></td><td>${esc(timeOnly(t.timestamp))}<span class="cell-secondary">${esc(new Date(t.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" }))} · UTC</span></td><td><div class="party-cell"><span class="party-avatar">${esc(t.sender_id.slice(-2))}</span><div><span class="party-name">${esc(t.sender_id)}</span><span class="cell-secondary">to ${esc(t.receiver_id)}</span></div></div></td><td class="amount-cell">${amount(t.amount)}<span class="currency-text">${esc(t.payment_currency)}</span></td><td>${scoreCell(t)}</td><td>${t.case_created_at ? esc(dateTime(t.case_created_at)) : latestCase(t.transaction_id) ? esc(dateTime(latestCase(t.transaction_id).created_at)) : "—"}</td><td>${statusBadge(t)}</td><td>${esc(attentionReason(t))}</td><td><button class="icon-button" data-transaction="${esc(t.transaction_id)}" aria-label="Investigate ${esc(t.transaction_id)}">${icon("chevron")}</button></td></tr>`).join("") || `<tr><td colspan="10">${state.transactions.length ? empty("No matching transactions", "Try another search or clear your filters.", `<button class="button" data-action="clear-filters">Clear filters</button>`) : empty("Ready for your first transaction", "Load a reproducible synthetic scenario to explore the workspace.", `<button class="button primary" data-action="seed">Load sample activity</button>`)}</td></tr>`}</tbody></table></div><div class="table-pagination"><span>${rows.length ? `${(state.tablePage - 1) * pageSize + 1}–${Math.min(state.tablePage * pageSize, rows.length)} of ${number(rows.length)} transactions` : "0 transactions"}${state.total > state.transactions.length ? ` · latest ${state.transactions.length} of ${number(state.total)} stored` : ""}</span><div class="pagination-buttons"><button class="icon-button" data-table-page="-1" aria-label="Previous page" ${state.tablePage === 1 ? "disabled" : ""}>${icon("left")}</button><span>${state.tablePage} / ${maxPage}</span><button class="icon-button" data-table-page="1" aria-label="Next page" ${state.tablePage === maxPage ? "disabled" : ""}>${icon("chevron")}</button></div></div></article>`;
+  }</div><div class="table-scroll"><table><thead><tr><th scope="col">Transaction ID</th><th scope="col"><button data-sort="timestamp">Event time ${icon("sort")}</button></th><th scope="col">Sender / Receiver</th><th scope="col"><button data-sort="amount">Amount ${icon("sort")}</button></th><th scope="col"><button data-sort="risk">Model probability ${icon("sort")}</button></th><th scope="col"><button data-sort="case_age">Case age ${icon("sort")}</button></th><th scope="col"><button data-sort="review_state">Review state ${icon("sort")}</button></th><th scope="col">Reason for attention</th><th scope="col"><span class="screen-reader">Actions</span></th></tr></thead><tbody>${displayed.map((t) => `<tr><td><button class="txn-link" data-transaction="${esc(t.transaction_id)}">${esc(t.transaction_id)}</button><span class="cell-secondary">${esc(t.payment_type)}</span></td><td>${esc(timeOnly(t.timestamp))}<span class="cell-secondary">${esc(new Date(t.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" }))} · UTC</span></td><td><div class="party-cell"><span class="party-avatar">${esc(t.sender_id.slice(-2))}</span><div><span class="party-name">${esc(t.sender_id)}</span><span class="cell-secondary">to ${esc(t.receiver_id)}</span></div></div></td><td class="amount-cell">${amount(t.amount)}<span class="currency-text">${esc(t.payment_currency)}</span></td><td>${scoreCell(t)}</td><td>${t.case_created_at ? esc(dateTime(t.case_created_at)) : latestCase(t.transaction_id) ? esc(dateTime(latestCase(t.transaction_id).created_at)) : "—"}</td><td>${statusBadge(t)}</td><td>${esc(attentionReason(t))}</td><td><button class="icon-button" data-transaction="${esc(t.transaction_id)}" aria-label="Investigate ${esc(t.transaction_id)}">${icon("chevron")}</button></td></tr>`).join("") || `<tr><td colspan="10">${state.transactions.length ? empty("No matching transactions", "Try another search or clear your filters.", `<button class="button" data-action="clear-filters">Clear filters</button>`) : empty("Ready for your first transaction", "Load a reproducible synthetic scenario to explore the workspace.", `<button class="button primary" data-action="seed">Load sample activity</button>`)}</td></tr>`}</tbody></table></div><div class="table-pagination"><span>${rows.length ? `${(state.tablePage - 1) * pageSize + 1}–${Math.min(state.tablePage * pageSize, resultCount)} of ${number(resultCount)} transactions` : "0 transactions"}${compact && state.total > state.transactions.length ? ` · latest ${state.transactions.length} of ${number(state.total)} stored` : ""}</span><div class="pagination-buttons"><button class="icon-button" data-table-page="-1" aria-label="Previous page" ${state.tablePage === 1 ? "disabled" : ""}>${icon("left")}</button><span>${state.tablePage} / ${maxPage}</span><button class="icon-button" data-table-page="1" aria-label="Next page" ${state.tablePage === maxPage ? "disabled" : ""}>${icon("chevron")}</button></div></div></article>`;
 }
 function renderModelCard() {
   const loaded = state.meta?.runtime_model_loaded;
@@ -655,9 +665,26 @@ function navigate(page) {
   state.casePage = 1;
   if (location.hash !== `#${page}`) history.replaceState(null, "", `${location.pathname}${location.search}#${page}`);
   renderPage();
+  if (page === "transactions") void loadQueuePage();
+  else if (page === "overview") void refresh();
   $("sidebar").classList.remove("visible");
   $("menu-toggle").setAttribute("aria-expanded", "false");
   window.scrollTo({ top: 0 });
+}
+function transactionRequestUrl(queuePage = state.page === "transactions") {
+  const params = new URLSearchParams({
+    limit: String(queuePage ? 12 : 500),
+    offset: String(queuePage ? (state.tablePage - 1) * 12 : 0),
+    q: state.query,
+    status: state.status,
+    model_band: state.modelBand,
+    disposition: state.disposition,
+    sort: state.sort,
+    direction: state.direction < 0 ? "desc" : "asc",
+  });
+  if (state.currency !== "all") params.set("currency", state.currency);
+  if (state.payment !== "all") params.set("payment", state.payment);
+  return `/api/v1/transactions?${params.toString()}`;
 }
 async function refresh({ initial = false, notify = false } = {}) {
   if (state.refreshing) return;
@@ -666,7 +693,7 @@ async function refresh({ initial = false, notify = false } = {}) {
   $("refresh").disabled = true;
   try {
     const results = await Promise.allSettled([
-      api(`/api/v1/transactions?limit=500${state.query ? `&q=${encodeURIComponent(state.query)}` : ""}`),
+      api(transactionRequestUrl()),
       api("/api/v1/investigations?limit=500"),
       api("/api/v1/monitoring/metrics"),
       api("/api/v1/model/metadata"),
@@ -686,6 +713,7 @@ async function refresh({ initial = false, notify = false } = {}) {
     if (tx) {
       state.transactions = tx.items;
       state.total = tx.total ?? tx.count;
+      state.transactionFacets = tx.facets || state.transactionFacets;
     }
     if (cases) {
       state.cases = cases.items;
@@ -795,6 +823,8 @@ function drawerMetadata(tx) {
 async function openTransaction(transactionId, caseId = null) {
   const token = ++state.drawerRequest;
   state.drawerTab = "evidence";
+  state.assistantResponse = null;
+  state.assistantPending = "";
   const params = new URLSearchParams(location.search);
   params.set("transaction", transactionId);
   if (caseId) params.set("case", caseId);
@@ -889,14 +919,16 @@ function renderEvidence(r) {
   const ai = r.narrative_summary
     ? `<div class="ai-summary"><h3>${icon("spark")} AI-selected evidence</h3>${r.narrative_summary.split("\n").map((line) => `<p>${esc(line)}</p>`).join("")}<div>${citations.map((id) => `<button class="source-id" data-evidence="${esc(id)}">${esc(id)}</button>`).join("")}</div><p>The model selects evidence IDs. RiskLens renders the statements directly from the verified case record.</p></div>`
     : "";
+  const linkedAssistantLine = (line) => esc(line).replace(/\[([A-Z]{2}-\d{2}|E-\d{2})\]/g,
+    (_match, evidenceId) => `<button class="source-id" data-evidence="${evidenceId}">${evidenceId}</button>`);
   const assistantResult = state.assistantResponse?.investigation_id === r.investigation_id
     ? state.assistantResponse.error
       ? `<div class="ai-summary" role="alert">${esc(state.assistantResponse.error)}</div>`
-      : `<div class="ai-summary" role="status"><h3>${icon("spark")}${esc(label(state.assistantResponse.intent))}</h3>${state.assistantResponse.summary.split("\n").map((line) => `<p>${esc(line)}</p>`).join("")}<p>Exact statements rendered from this case record. ${numeric(state.assistantResponse.latency_ms).toFixed(0)} ms · ${state.assistantResponse.token_usage ?? "—"} provider tokens.</p></div>`
+      : `<div class="ai-summary" role="status"><h3>${icon("spark")}${esc(label(state.assistantResponse.intent))}</h3>${state.assistantResponse.summary.split("\n").map((line) => `<p>${linkedAssistantLine(line)}</p>`).join("")}<p>Exact statements rendered from this case record. ${numeric(state.assistantResponse.latency_ms).toFixed(0)} ms · ${state.assistantResponse.token_usage ?? "—"} provider tokens.</p></div>`
     : state.assistantPending
       ? `<div class="ai-summary" role="status">Selecting evidence for ${esc(label(state.assistantPending))}…</div>`
       : "";
-  const assistant = `<section class="drawer-section"><h3>${icon("spark")}Investigation assistant</h3><p class="view-note">Ask the opt-in model to select case evidence for a specific analyst task. Calculations and final wording remain backend-owned.</p><div class="button-row"><button class="button small" data-assistant-intent="explain_concern">Explain concern</button><button class="button small" data-assistant-intent="challenge_alert">Challenge alert</button><button class="button small" data-assistant-intent="identify_missing_information">Identify missing information</button></div>${assistantResult}</section>`;
+  const assistant = `<section class="drawer-section"><h3>${icon("spark")}Investigation assistant</h3><p class="view-note">Ask the opt-in model to select case evidence for a specific analyst task. Calculations and final wording remain backend-owned.</p><div class="button-row"><button class="button small" data-assistant-intent="explain_concern" ${state.assistantPending ? "disabled" : ""}>Explain concern</button><button class="button small" data-assistant-intent="challenge_alert" ${state.assistantPending ? "disabled" : ""}>Challenge alert</button><button class="button small" data-assistant-intent="identify_missing_information" ${state.assistantPending ? "disabled" : ""}>Identify missing information</button></div>${assistantResult}</section>`;
   const shap = r.contributions?.length
     ? `<section class="drawer-section"><h3>${icon("chart")}Local model attribution</h3>${r.contributions
         .map((c) => {
@@ -910,9 +942,9 @@ function renderEvidence(r) {
           "",
         )}<p class="view-note">SHAP explains the underlying estimator on its model-output scale. Contributions do not add directly to the calibrated probability and are not causal evidence.</p></section>`
     : "";
-  const list = (title, items, name) =>
+  const list = (title, items, name, prefix) =>
     items?.length
-      ? `<section class="drawer-section"><h3>${icon(name)}${title}</h3><ul class="bullet-list">${items.map((s) => `<li>${esc(s)}</li>`).join("")}</ul></section>`
+      ? `<section class="drawer-section"><h3>${icon(name)}${title}</h3><ul class="bullet-list">${items.map((s, index) => `<li id="evidence-${prefix}-${String(index + 1).padStart(2, "0")}">${esc(s)}</li>`).join("")}</ul></section>`
       : "";
   return (
     ai +
@@ -936,10 +968,10 @@ function renderEvidence(r) {
       )
       .join("")}</section>` +
     shap +
-    list("Supporting indicators", r.supporting_indicators, "pulse") +
-    list("Counter-evidence", r.counter_evidence, "shield") +
-    list("Missing information", r.missing_information, "search") +
-    list("Unresolved uncertainties", r.unresolved_uncertainties, "info")
+    list("Supporting indicators", r.supporting_indicators, "pulse", "SI") +
+    list("Counter-evidence", r.counter_evidence, "shield", "CE") +
+    list("Missing information", r.missing_information, "search", "MI") +
+    list("Unresolved uncertainties", r.unresolved_uncertainties, "info", "UN")
   );
 }
 function renderTrace(events) {
@@ -1060,7 +1092,7 @@ async function runInvestigation() {
 }
 async function askInvestigationAssistant(intent) {
   const investigationId = state.drawer?.report?.investigation_id;
-  if (!investigationId) return;
+  if (!investigationId || state.assistantPending) return;
   state.assistantPending = intent;
   state.assistantResponse = null;
   renderDrawer();
@@ -1225,7 +1257,8 @@ async function resetDemo() {
 function filterRender() {
   state.tablePage = 1;
   syncUrlState();
-  renderPage();
+  if (state.page === "transactions") void loadQueuePage();
+  else renderPage();
 }
 function syncUrlState() {
   const params = new URLSearchParams(location.search);
@@ -1233,6 +1266,8 @@ function syncUrlState() {
     ["q", state.query, ""], ["status", state.status, "all"],
     ["band", state.modelBand, "all"], ["disposition", state.disposition, "all"],
     ["currency", state.currency, "all"], ["payment", state.payment, "all"],
+    ["sort", state.sort, "timestamp"], ["direction", state.direction < 0 ? "desc" : "asc", "desc"],
+    ["page", String(state.tablePage), "1"],
   ]) {
     if (value && value !== defaultValue) params.set(key, value);
     else params.delete(key);
@@ -1241,17 +1276,33 @@ function syncUrlState() {
   history.replaceState(null, "", `${location.pathname}${search}${location.hash}`);
 }
 async function searchTransactionsAcrossStore() {
+  if (state.page === "transactions") return loadQueuePage();
   const requestId = ++state.searchRequest;
   try {
-    const result = await api(`/api/v1/transactions?limit=500&q=${encodeURIComponent(state.query)}`);
+    const result = await api(transactionRequestUrl(false));
     if (requestId !== state.searchRequest) return;
     state.transactions = result.items;
     state.total = result.total;
+    state.transactionFacets = result.facets || state.transactionFacets;
     state.tablePage = 1;
     syncUrlState();
     renderPage();
   } catch (error) {
     if (requestId === state.searchRequest) toast(`Transaction search failed: ${error.message}`, true);
+  }
+}
+async function loadQueuePage() {
+  const requestId = ++state.searchRequest;
+  try {
+    const result = await api(transactionRequestUrl(true));
+    if (requestId !== state.searchRequest) return;
+    state.transactions = result.items;
+    state.total = result.total;
+    state.transactionFacets = result.facets || state.transactionFacets;
+    syncUrlState();
+    renderPage();
+  } catch (error) {
+    if (requestId === state.searchRequest) toast(`Transaction queue could not load: ${error.message}`, true);
   }
 }
 let inputDebounce;
@@ -1336,12 +1387,15 @@ document.addEventListener("click", async (event) => {
       state.sort = target.dataset.sort;
       state.direction = -1;
     }
-    renderPage();
+    syncUrlState();
+    if (state.page === "transactions") await loadQueuePage();
+    else renderPage();
     return;
   }
   if (target.dataset.tablePage) {
     state.tablePage += Number(target.dataset.tablePage);
-    renderPage();
+    if (state.page === "transactions") await loadQueuePage();
+    else renderPage();
     return;
   }
   if (target.dataset.casePage) {
@@ -1427,16 +1481,18 @@ document.addEventListener("click", async (event) => {
     }
   }
   if (action === "guided-investigation") {
+    if ((state.total > 0 || state.caseTotal > 0) && !window.confirm(
+      "The guided walkthrough replaces existing simulated transactions and their investigations in this browser workspace. Other transaction sources remain. Continue?",
+    )) return;
     target.disabled = true;
     try {
       const scenario = $("scenario-select")?.value || "burst";
-      await post(`/api/v1/simulation/reset?scenario=${encodeURIComponent(scenario)}&count=36`);
+      if (state.streamTimer || state.simulation.running) await stopStream({ silent: true });
+      const walkthrough = await post(`/api/v1/simulation/reset?scenario=${encodeURIComponent(scenario)}&count=36`);
+      state.guidedObjective = walkthrough.learning_objective;
       await refresh();
-      const newest = [...state.transactions]
-        .filter((transaction) => transaction.source === "simulator")
-        .sort((a, b) => b.timestamp.localeCompare(a.timestamp) || b.transaction_id.localeCompare(a.transaction_id))[0];
-      if (!newest) throw new Error("The selected scenario did not create a transaction.");
-      await openTransaction(newest.transaction_id);
+      if (!walkthrough.focus_transaction_id) throw new Error("The selected scenario did not provide a focus transaction.");
+      await openTransaction(walkthrough.focus_transaction_id);
       if (state.drawer) await runInvestigation();
     } catch (error) {
       toast(`Guided investigation could not start: ${error.message}`, true);
@@ -1557,6 +1613,9 @@ async function init() {
   state.disposition = params.get("disposition") || "all";
   state.currency = params.get("currency") || "all";
   state.payment = params.get("payment") || "all";
+  state.sort = params.get("sort") || "timestamp";
+  state.direction = params.get("direction") === "asc" ? 1 : -1;
+  state.tablePage = Math.max(1, Number(params.get("page") || 1));
   state.page = pageNames[location.hash.slice(1)]
     ? location.hash.slice(1)
     : "overview";
