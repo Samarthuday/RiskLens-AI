@@ -50,7 +50,7 @@ class Simulator:
             amount = round(self.rng.uniform(90, 110), 2) if explainable else round(self.rng.lognormvariate(4.0, 0.9), 2)
             if burst:
                 amount = round(self.rng.uniform(4500, 12500), 2)
-            currency = "USD" if explainable else self.rng.choice(["USD", "EUR", "GBP"])
+            currency = "USD" if explainable or burst else self.rng.choice(["USD", "EUR", "GBP"])
             receive_currency = currency if explainable or self.rng.random() > 0.12 else self.rng.choice(["USD", "EUR", "GBP"])
             sender_location = "US" if explainable else self.rng.choice(["US", "GB", "DE", "IN"])
             receiver_location = sender_location if explainable or self.rng.random() > 0.14 else self.rng.choice(["US", "GB", "DE", "IN"])

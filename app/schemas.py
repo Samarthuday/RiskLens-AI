@@ -17,7 +17,7 @@ class TransactionCreate(BaseModel):
     received_currency: str = Field(default="USD", min_length=3, max_length=3)
     sender_location: str = Field(default="US", min_length=2, max_length=8)
     receiver_location: str = Field(default="US", min_length=2, max_length=8)
-    payment_type: str = Field(default="Transfer", max_length=32)
+    payment_type: str = Field(default="Transfer", min_length=1, max_length=32)
     description: str = Field(default="Synthetic demo transfer", max_length=500)
     source: Literal["simulator", "manual", "replay"] = "manual"
 
@@ -26,10 +26,10 @@ class TransactionCreate(BaseModel):
     def strip_description(cls, value: str) -> str:
         return value.strip()
 
-    @field_validator("sender_id", "receiver_id", "sender_location", "receiver_location", "payment_type")
+    @field_validator("sender_id", "receiver_id", "sender_location", "receiver_location", "payment_type", mode="before")
     @classmethod
-    def trim_categories(cls, value: str) -> str:
-        return value.strip()
+    def trim_categories(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
     @field_validator("timestamp")
     @classmethod
@@ -51,7 +51,7 @@ class ManualTransactionCreate(TransactionCreate):
     received_currency: str = Field(min_length=3, max_length=3)
     sender_location: str = Field(min_length=2, max_length=8)
     receiver_location: str = Field(min_length=2, max_length=8)
-    payment_type: str = Field(max_length=32)
+    payment_type: str = Field(min_length=1, max_length=32)
     source: Literal["manual"] = "manual"
     description: str = Field(default="", max_length=500)
 

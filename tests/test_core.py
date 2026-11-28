@@ -46,6 +46,19 @@ def test_simulator_reproducibility():
     assert all("fraud" not in row.model_dump(mode="json") for row in first)
 
 
+@pytest.mark.parametrize("field", ["sender_id", "receiver_id", "sender_location", "receiver_location", "payment_type"])
+@pytest.mark.parametrize("value", ["   ", "  xx  "])
+def test_required_transaction_context_is_trimmed_before_length_validation(field, value):
+    payload = tx("trim_test", datetime(2025, 1, 1, tzinfo=timezone.utc)).model_dump()
+    payload[field] = value
+    if value.strip():
+        record = TransactionCreate.model_validate(payload)
+        assert getattr(record, field) == value.strip()
+    else:
+        with pytest.raises(ValueError):
+            TransactionCreate.model_validate(payload)
+
+
 def test_guided_simulator_scenarios_are_named_and_reproducible():
     explainable = Simulator(12).reset("explainable", 36)
     assert all(item.sender_id == "acct_003" and item.receiver_id == "merchant_01" for item in explainable)
@@ -53,6 +66,19 @@ def test_guided_simulator_scenarios_are_named_and_reproducible():
     cold_start = Simulator(12).reset("insufficient_history", 36)
     assert cold_start[-1].sender_id == "acct_new_035"
     assert all(item.sender_id != cold_start[-1].sender_id for item in cold_start[:-1])
+
+
+@pytest.mark.parametrize("scenario,expected_id,objective_text", [
+    ("burst", "sim_41_00030", "velocity"),
+    ("explainable", "sim_41_00035", "counter-evidence"),
+    ("insufficient_history", "sim_41_00035", "abstention"),
+])
+def test_guided_simulation_returns_explanatory_focus(scenario, expected_id, objective_text, tmp_path):
+    client = TestClient(create_app(tmp_path / "missing.joblib", tmp_path / f"{scenario}.sqlite3"))
+    result = client.post(f"/api/v1/simulation/reset?scenario={scenario}&count=36")
+    assert result.status_code == 200
+    assert result.json()["focus_transaction_id"] == expected_id
+    assert objective_text in result.json()["learning_objective"]
 
 
 def test_policy_costs_are_bounded_and_budgeted():
@@ -151,23 +177,29 @@ def test_server_transaction_search_finds_matching_record_beyond_latest_500(tmp_p
             """INSERT INTO transactions (transaction_id,timestamp,sender_id,receiver_id,amount,payment_currency,
                received_currency,sender_location,receiver_location,payment_type,description,source,created_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            [(f"new_{index:04d}", f"2025-02-{(index % 27) + 1:02d}T00:00:00+00:00", "recent_sender",
+            [(f"new_{index:04d}", f"2025-02-{(index % 27) + 1:02d}T00:00:00+00:00", "matching_sender",
               "recent_receiver", 1, "USD", "USD", "US", "US", "Transfer", "fixture", "manual",
               "2025-02-28T00:00:00+00:00") for index in range(510)]
-            + [("old_unique_case", "2020-01-01T00:00:00+00:00", "archived_sender", "archived_receiver",
+            + [("old_matching_case", "2020-01-01T00:00:00+00:00", "matching_sender", "archived_receiver",
                 1, "USD", "USD", "US", "US", "Transfer", "fixture", "manual", "2020-01-01T00:00:00+00:00")],
         )
     client = TestClient(app)
-    created_case = client.post("/api/v1/investigations", json={"transaction_id": "old_unique_case"})
+    created_case = client.post("/api/v1/investigations", json={"transaction_id": "old_matching_case"})
     assert created_case.status_code == 200
-    response = client.get("/api/v1/transactions?limit=10&q=old_unique_case")
+    reviewed = client.post(f"/api/v1/cases/{created_case.json()['investigation_id']}/review",
+                           json={"decision": "escalated", "analyst_note": "older case regression"})
+    assert reviewed.status_code == 200
+    response = client.get("/api/v1/transactions?limit=12&offset=0&q=matching_sender&status=escalated&sort=case_age&direction=asc")
     assert response.status_code == 200
     assert response.json()["total"] == 1
     older_case = response.json()["items"][0]
-    assert older_case["transaction_id"] == "old_unique_case"
+    assert older_case["transaction_id"] == "old_matching_case"
     assert older_case["investigation_id"] == created_case.json()["investigation_id"]
-    assert older_case["case_status"] == "open"
+    assert older_case["case_status"] == "reviewed"
+    assert older_case["review_decision"] == "escalated"
     assert older_case["case_created_at"]
+    second_page = client.get("/api/v1/transactions?limit=1&offset=510&q=matching_sender&sort=timestamp&direction=desc")
+    assert second_page.json()["items"][0]["transaction_id"] == "old_matching_case"
 
 
 def test_cold_start_and_single_history_do_not_create_reassuring_amount_evidence(tmp_path):
@@ -361,6 +393,22 @@ def test_manual_ingestion_requires_model_context_and_finite_amount(tmp_path):
                 "sender_location": "IN", "receiver_location": "IN", "payment_type": "Transfer"}
     assert client.post("/api/v1/transactions", json={**complete, "amount": "NaN"}).status_code == 422
     assert client.post("/api/v1/transactions", json={**complete, "payment_currency": "1$X"}).status_code == 422
+
+
+@pytest.mark.parametrize("field,value", [
+    ("sender_id", "  "), ("receiver_id", "  "), ("sender_location", "  "),
+    ("receiver_location", "  "), ("payment_type", ""), ("payment_type", "   "),
+])
+def test_manual_ingestion_rejects_blank_required_context_after_normalization(tmp_path, field, value):
+    client = TestClient(create_app(tmp_path / "missing.joblib", tmp_path / "db.sqlite3"))
+    payload = {
+        "transaction_id": "txn_blank_context", "sender_id": "acct_1", "receiver_id": "acct_2",
+        "amount": 10, "payment_currency": "INR", "received_currency": "INR",
+        "sender_location": "IN", "receiver_location": "GB", "payment_type": "Transfer",
+    }
+    payload[field] = value
+    response = client.post("/api/v1/transactions", json=payload)
+    assert response.status_code == 422
 
 
 @pytest.mark.parametrize("invalid", [["NaN", 0.2], [float("inf"), 0.2], [float("-inf"), 0.2], ["0.2", 0.3], [True, 0.4]])
