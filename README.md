@@ -61,7 +61,7 @@ cd RiskLens-AI
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -r requirements.lock
+python -m pip install -c requirements.lock .
 python -m pip install --no-deps --no-build-isolation -e .
 
 cp .env.example .env
@@ -71,6 +71,8 @@ uvicorn app.main:app --host 127.0.0.1 --port 7860
 Open <http://127.0.0.1:7860>. The interactive API docs are at <http://127.0.0.1:7860/api/docs>.
 
 No raw dataset, model, API key, or payment-provider credentials are needed for the local synthetic demo. The default SQLite database is `data/risklens.sqlite3` and is ignored by Git. To use the development launcher instead, run `python scripts/dev.py` (port 3000).
+
+The normal install is runtime-only. For tests and training tools, install the full development lock with `python -m pip install -r requirements.lock`; for a compatible model artifact, install the `model` extra. The Docker image excludes training and model packages by default. On an amd64 Linux host, build model support with `docker compose build --build-arg INSTALL_MODEL_CPU=true`; this uses the CPU-only XGBoost distribution.
 
 ### Try the guided workflow
 
@@ -171,13 +173,13 @@ cp .env.example .env
 docker compose up --build
 ```
 
-The application listens on port 7860. Without a trusted artifact, it starts in evidence-only mode. See [deployment guidance](docs/deployment.md) before exposing an instance publicly.
+The application listens on port 7860. Without a trusted artifact, it starts in evidence-only mode. Docker Compose persists `/app/data` in `./data`. Use a single backend instance while the app uses SQLite and per-process rate limits. See [deployment guidance](docs/deployment.md) before exposing an instance publicly.
 
 ## Security and limitations
 
 - This is a simulated financial research demonstration. It does not approve, reject, hold, refund, or move real money.
 - Analyst dispositions remain human-owned. Assistant output is optional, bounded, and read-only.
-- The default local configuration is intended for development. SQLite, per-process rate limits, and disposable browser sessions are not production authentication, distributed controls, or managed persistence.
+- The default local configuration is intended for development. SQLite needs a persistent volume and a single backend instance; per-process rate limits and disposable browser sessions are not production authentication, distributed controls, or managed persistence. A PostgreSQL URL is rejected because no PostgreSQL adapter is implemented.
 - No public deployment URL or live Razorpay Test Mode validation is claimed.
 - Synthetic SAML-D results do not establish performance on institution data. Score-distribution drift does not establish a drop in predictive performance.
 - SAML-D is identified upstream as CC BY-NC-SA 4.0. Confirm that the intended use and artifact distribution are permitted before training or publishing a derived model.

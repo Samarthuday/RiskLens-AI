@@ -36,6 +36,32 @@ class Simulator:
     def status(self) -> dict[str, int | bool | str]:
         return {"running": self.running, "scenario": self.scenario, "generated_count": self.index, "seed": self.seed}
 
+    def snapshot(self) -> dict[str, object]:
+        return {
+            "seed": self.seed,
+            "scenario": self.scenario,
+            "generated_count": self.index,
+            "running": self.running,
+            "rng_state": self.rng.getstate(),
+        }
+
+    @classmethod
+    def from_snapshot(cls, snapshot: dict[str, object], default_seed: int = 41) -> "Simulator":
+        simulator = cls(int(snapshot.get("seed", default_seed)))
+        scenario = snapshot.get("scenario", "burst")
+        if scenario not in {"routine", "burst", "explainable", "insufficient_history"}:
+            scenario = "burst"
+        simulator.scenario = scenario
+        simulator.index = max(0, int(snapshot.get("generated_count", 0)))
+        simulator.running = bool(snapshot.get("running", False))
+        random_state = snapshot.get("rng_state")
+        if random_state is not None:
+            def as_tuple(value):
+                return tuple(as_tuple(item) for item in value) if isinstance(value, list) else value
+
+            simulator.rng.setstate(as_tuple(random_state))
+        return simulator
+
     def next_batch(self, count: int = 5) -> list[TransactionCreate]:
         records = []
         accounts = [f"acct_{number:03d}" for number in range(12)]

@@ -1,4 +1,6 @@
 import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -7,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 
+from app.config import _sqlite_database_path
 from app.features import FEATURE_SCHEMA_VERSION, MODEL_FEATURES, build_feature_vector
 from app.investigation import validate_report
 from app.main import create_app
@@ -39,11 +42,96 @@ def test_feature_schema_order_and_strict_point_in_time():
     assert schema["feature_names"] == MODEL_FEATURES
 
 
+def test_database_config_rejects_non_sqlite_url_instead_of_treating_it_as_a_path():
+    assert _sqlite_database_path("sqlite:////app/data/risklens.sqlite3") == Path("/app/data/risklens.sqlite3")
+    with pytest.raises(ValueError, match="SQLite URLs only"):
+        _sqlite_database_path("postgresql://db.example/risklens")
+
+
+def test_observability_and_webhook_receipts_follow_configured_retention(tmp_path):
+    from app.payments import normalize_payment_event
+
+    store = create_app(tmp_path / "missing.joblib", tmp_path / "retention.sqlite3").state.store
+    stale = "2000-01-01T00:00:00+00:00"
+    with store.connect() as db:
+        db.execute("INSERT INTO request_observations (route,status_code,duration_ms,created_at) VALUES (?,?,?,?)",
+                   ("/old", 200, 1, stale))
+        db.execute("INSERT INTO audit_events (event_type,details_json,created_at) VALUES (?,?,?)",
+                   ("old_audit", "{}", stale))
+        db.execute("""INSERT INTO razorpay_events
+            (provider_event_id,event_type,payment_id,amount_subunits,currency,payment_status,
+             event_created_at,received_at,payload_sha256) VALUES (?,?,?,?,?,?,?,?,?)""",
+                   ("expired_event", "payment.failed", "pay_expired", 100, "INR", "failed", stale, stale, "old"))
+        db.execute("INSERT INTO razorpay_deliveries (provider_event_id,received_at,payload_sha256,outcome) VALUES (?,?,?,?)",
+                   ("expired_event", stale, "old", "duplicate_delivery"))
+    store.record_request("/new", 200, 1)
+    store.audit(None, None, "new_audit", {})
+    body = json.dumps({"event": "payment.authorized", "created_at": 1,
+                       "payload": {"payment": {"entity": {"entity": "payment", "id": "pay_retention",
+                       "amount": 100, "currency": "INR", "status": "authorized"}}}}).encode()
+    event = normalize_payment_event(body, "new_event", datetime.now(timezone.utc).isoformat())
+    store.accept_razorpay_event(event)
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM request_observations WHERE route='/old'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='old_audit'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM razorpay_events WHERE provider_event_id='expired_event'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM razorpay_deliveries WHERE provider_event_id='expired_event'").fetchone()[0] == 0
+
+
 def test_simulator_reproducibility():
     first = Simulator(12).reset("burst", 36)
     second = Simulator(12).reset("burst", 36)
     assert [x.model_dump(mode="json") for x in first] == [x.model_dump(mode="json") for x in second]
     assert all("fraud" not in row.model_dump(mode="json") for row in first)
+
+
+def test_simulator_state_survives_application_restart_and_resumes(tmp_path):
+    db_path = tmp_path / "simulator-restart.sqlite3"
+    first_app = create_app(tmp_path / "missing.joblib", db_path, session_isolation=True)
+    first_client = TestClient(first_app)
+    seeded = first_client.post("/api/v1/simulation/reset?scenario=burst&count=36")
+    cookie = first_client.cookies.get("risklens_session")
+    assert seeded.status_code == 200
+    assert first_client.post("/api/v1/simulation/start").json()["running"] is True
+
+    restarted = TestClient(create_app(tmp_path / "missing.joblib", db_path, session_isolation=True))
+    restarted.cookies.set("risklens_session", cookie)
+    status = restarted.get("/api/v1/simulation/status").json()
+    assert status == {"running": True, "scenario": "burst", "generated_count": 36, "seed": 41}
+
+    resumed = restarted.post("/api/v1/simulation/step?count=5")
+    assert resumed.status_code == 200, resumed.text
+    assert [item["transaction_id"] for item in resumed.json()["inserted"]] == [
+        f"sim_41_{index:05d}" for index in range(36, 41)
+    ]
+    assert restarted.get("/api/v1/monitoring/metrics").json()["transaction_count"] == 41
+
+
+def test_simulator_concurrent_batches_allocate_unique_counters(tmp_path):
+    store = create_app(tmp_path / "missing.joblib", tmp_path / "simulator-concurrent.sqlite3").state.store
+    store.reset_simulation(41, "burst", 36)
+    store.set_simulation_running(41, True)
+
+    def advance(_):
+        return store.advance_simulation(41, 5)[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        batches = list(pool.map(advance, range(2)))
+    ids = [row["transaction_id"] for batch in batches for row in batch]
+    assert len(ids) == len(set(ids)) == 10
+    assert set(ids) == {f"sim_41_{index:05d}" for index in range(36, 46)}
+    assert store.simulation_status(41)["generated_count"] == 46
+
+
+def test_failed_simulator_batch_rolls_back_counter_and_partial_records(tmp_path):
+    store = create_app(tmp_path / "missing.joblib", tmp_path / "simulator-rollback.sqlite3").state.store
+    store.reset_simulation(41, "routine", 2)
+    store.set_simulation_running(41, True)
+    store.add_transaction(tx("sim_41_00002", datetime(2025, 1, 1, tzinfo=timezone.utc)).model_dump(mode="python"))
+    with pytest.raises(sqlite3.IntegrityError):
+        store.advance_simulation(41, 3)
+    assert store.simulation_status(41)["generated_count"] == 2
+    assert store.get_transaction("sim_41_00003") is None
 
 
 @pytest.mark.parametrize("field", ["sender_id", "receiver_id", "sender_location", "receiver_location", "payment_type"])
@@ -202,6 +290,30 @@ def test_server_transaction_search_finds_matching_record_beyond_latest_500(tmp_p
     assert second_page.json()["items"][0]["transaction_id"] == "old_matching_case"
 
 
+def test_server_case_search_finds_matching_case_beyond_latest_500(tmp_path):
+    app = create_app(tmp_path / "missing.joblib", tmp_path / "older-cases.sqlite3")
+    client = TestClient(app)
+    app.state.store.add_transaction(tx("case_search_tx", datetime(2020, 1, 1, tzinfo=timezone.utc)).model_dump(mode="python"))
+    with app.state.store.connect() as db:
+        db.executemany(
+            "INSERT INTO investigations (investigation_id,transaction_id,created_at,report_json) VALUES (?,?,?,?)",
+            [(f"new_case_{index:04d}", "case_search_tx", f"2025-02-{(index % 27) + 1:02d}T00:00:00+00:00",
+              json.dumps({"investigation_id": f"new_case_{index:04d}", "transaction_id": "case_search_tx",
+                          "created_at": "2025-02-01T00:00:00+00:00", "status": "reviewed",
+                          "review_decision": "dismissed", "analyst_note": "routine", "evidence": []}))
+             for index in range(510)]
+            + [("archived_escalation", "case_search_tx", "2020-01-01T00:00:00+00:00",
+                json.dumps({"investigation_id": "archived_escalation", "transaction_id": "case_search_tx",
+                            "created_at": "2020-01-01T00:00:00+00:00", "status": "reviewed",
+                            "review_decision": "escalated", "analyst_note": "unique archived review",
+                            "evidence": []}))],
+        )
+    response = client.get("/api/v1/investigations?limit=12&q=unique%20archived%20review&status=escalated")
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    assert response.json()["items"][0]["investigation_id"] == "archived_escalation"
+
+
 def test_cold_start_and_single_history_do_not_create_reassuring_amount_evidence(tmp_path):
     app = create_app(tmp_path / "missing.joblib", tmp_path / "cold.sqlite3")
     client = TestClient(app)
@@ -273,6 +385,28 @@ def test_investigation_assistant_accepts_intent_and_returns_backend_rendered_evi
     assert result.status_code == 200, result.text
     assert result.json()["intent"] == "challenge_alert"
     assert "[CE-" in result.json()["summary"]
+    usage = client.get("/api/v1/monitoring/metrics").json()
+    assert usage["llm_attempt_count"] == 1
+    assert usage["llm_call_count"] == 1
+    assert usage["llm_token_usage"] == 12
+    assert usage["llm_estimated_cost"] is None
+    assert usage["llm_cost_status"] == "unknown_or_partial"
+
+    class FailingProvider:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def synthesize(self, *_args, **_kwargs):
+            raise TimeoutError("provider timeout")
+
+    monkeypatch.setattr(main_module, "OpenAICompatibleProvider", FailingProvider)
+    fallback = client.post(f"/api/v1/investigations/{report['investigation_id']}/assistant",
+                           json={"intent": "explain_concern"})
+    assert fallback.status_code == 502
+    usage = client.get("/api/v1/monitoring/metrics").json()
+    assert usage["llm_attempt_count"] == 2
+    assert usage["llm_fallback_count"] == 1
+    assert usage["llm_estimated_cost"] is None
     invalid = client.post(f"/api/v1/investigations/{report['investigation_id']}/assistant",
                           json={"intent": "approve_payment"})
     assert invalid.status_code == 422
@@ -362,6 +496,21 @@ def test_transaction_ingestion_is_idempotent_and_rejects_conflicting_reuse(tmp_p
     assert client.post("/api/v1/transactions", json=payload).status_code == 409
 
 
+def test_manual_transaction_retry_requires_explicit_stable_event_timestamp(tmp_path):
+    client = TestClient(create_app(tmp_path / "missing.joblib", tmp_path / "manual-time.sqlite3"))
+    payload = {
+        "transaction_id": "txn_retry_time", "sender_id": "acct_1", "receiver_id": "acct_2",
+        "amount": 100, "payment_currency": "INR", "received_currency": "INR",
+        "sender_location": "IN", "receiver_location": "IN", "payment_type": "Transfer",
+    }
+    assert client.post("/api/v1/transactions", json=payload).status_code == 422
+    payload["timestamp"] = "2025-03-01T13:45:00Z"
+    assert client.post("/api/v1/transactions", json=payload).status_code == 201
+    retry = client.post("/api/v1/transactions", json=payload)
+    assert retry.status_code == 201
+    assert retry.json()["idempotent_replay"] is True
+
+
 def test_api_cannot_forge_simulator_provenance(tmp_path):
     client = TestClient(create_app(tmp_path / "missing.joblib", tmp_path / "db.sqlite3"))
     response = client.post("/api/v1/transactions", json={
@@ -373,7 +522,7 @@ def test_api_cannot_forge_simulator_provenance(tmp_path):
     assert response.status_code == 422
     response = client.post("/api/v1/transactions", json={
         "transaction_id": "txn_source_1", "sender_id": "acct_1", "receiver_id": "acct_2",
-        "amount": 10, "payment_currency": "INR", "received_currency": "INR",
+        "timestamp": "2025-03-01T13:45:00Z", "amount": 10, "payment_currency": "INR", "received_currency": "INR",
         "sender_location": "IN", "receiver_location": "IN", "payment_type": "Transfer",
     })
     assert response.status_code == 201

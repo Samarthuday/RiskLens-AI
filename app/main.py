@@ -2,6 +2,7 @@
 
 import asyncio
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -21,7 +22,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import ROOT, get_settings
-from app.database import ACTIVE_SESSION_ID, Store
+from app.database import ACTIVE_SESSION_ID, SimulationPausedError, Store
 from app.features import FEATURE_SCHEMA_VERSION, build_feature_vector
 from app.investigation import investigate
 from app.llm import OpenAICompatibleProvider
@@ -36,7 +37,6 @@ from app.schemas import (
     ReviewRequest,
     TransactionScoreRequest,
 )
-from app.simulator import SimulatorPool
 
 METRICS_PATH = ROOT / "research/reported_metrics.json"
 PUBLIC_PATH = ROOT / "public"
@@ -45,14 +45,34 @@ PUBLIC_PATH = ROOT / "public"
 class RequestGuard(BaseHTTPMiddleware):
     """Small single-process rate and body-size guard for the local portfolio demo."""
 
-    def __init__(self, app, limit_per_minute: int = 120):
+    def __init__(self, app, limit_per_minute: int = 120, trusted_proxy_cidrs: tuple[str, ...] = ()):
         super().__init__(app)
         self.limit = limit_per_minute
         self.requests: dict[str, deque] = defaultdict(deque)
+        self.trusted_proxies = tuple(ipaddress.ip_network(value, strict=False) for value in trusted_proxy_cidrs)
+
+    def client_identity(self, peer_address: str, forwarded_for: str | None) -> str:
+        try:
+            peer = ipaddress.ip_address(peer_address)
+        except ValueError:
+            return peer_address
+        if not any(peer in network for network in self.trusted_proxies) or not forwarded_for:
+            return str(peer)
+        forwarded = []
+        for value in forwarded_for.split(","):
+            try:
+                forwarded.append(ipaddress.ip_address(value.strip()))
+            except ValueError:
+                continue
+        for address in reversed(forwarded):
+            if not any(address in network for network in self.trusted_proxies):
+                return str(address)
+        return str(peer)
 
     async def dispatch(self, request: Request, call_next):
         if self.limit > 0 and request.url.path.startswith("/api/") and request.url.path not in {"/api/health", "/api/v1/health", "/api/v1/ready"}:
-            address = request.client.host if request.client else "unknown"
+            peer_address = request.client.host if request.client else "unknown"
+            address = self.client_identity(peer_address, request.headers.get("x-forwarded-for"))
             now = time.monotonic()
             history = self.requests[address]
             while history and history[0] < now - 60:
@@ -116,10 +136,9 @@ class RequestBodyLimitMiddleware:
 class SessionStoreMiddleware:
     """Select an isolated SQLite store using the signed, HTTP-only session cookie."""
 
-    def __init__(self, app, store: Store, simulator: SimulatorPool, max_sessions: int = 500):
+    def __init__(self, app, store: Store, max_sessions: int = 500):
         self.app = app
         self.store = store
-        self.simulator = simulator
         self.max_sessions = max_sessions
         self._active: dict[str, int] = {}
         self._active_lock = threading.RLock()
@@ -139,12 +158,11 @@ class SessionStoreMiddleware:
         with self._active_lock:
             self._active[session_id] = self._active.get(session_id, 0) + 1
         try:
-            removed = self.store.prune_expired_sessions(
+            self.store.prune_expired_sessions(
                 max_sessions=self.max_sessions,
                 preserve_session_id=session_id if is_new_session else None,
                 protected_session_ids=set(self._active),
             )
-            self.simulator.remove_sessions(removed)
         except Exception:
             with self._active_lock:
                 self._active[session_id] -= 1
@@ -223,7 +241,6 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
     resolved_model_path = model_path or settings.model_path
     artifact, model_error, checksum = load_artifact(resolved_model_path, settings.model_sha256)
     store = Store(database_path)
-    simulator = SimulatorPool(settings.demo_seed, settings.max_demo_sessions)
     app = FastAPI(
         title="RiskLens AI — Transaction Surveillance",
         description="Synthetic suspicious-activity monitoring, evidence-based investigations, and optional version-compatible model inference.",
@@ -233,7 +250,6 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         redoc_url=None,
     )
     app.state.store = store
-    app.state.simulator = simulator
     app.state.model = artifact
     app.state.model_error = model_error
     app.state.model_sha256 = checksum
@@ -245,14 +261,14 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
                    for item in error.errors()]
         return JSONResponse(status_code=422, content={"detail": details})
 
-    app.add_middleware(RequestGuard, limit_per_minute=settings.rate_limit_per_minute)
+    app.add_middleware(RequestGuard, limit_per_minute=settings.rate_limit_per_minute,
+                       trusted_proxy_cidrs=settings.trusted_proxy_cidrs)
     app.add_middleware(RequestBodyLimitMiddleware, max_bytes=1_000_000)
     app.add_middleware(RequestMetricsMiddleware, store=store)
     if session_isolation:
-        removed = store.prune_expired_sessions(max_sessions=settings.max_demo_sessions)
-        simulator.remove_sessions(removed)
+        store.prune_expired_sessions(max_sessions=settings.max_demo_sessions)
         # Middleware wraps in reverse registration order: sessions must be outermost.
-        app.add_middleware(SessionStoreMiddleware, store=store, simulator=simulator, max_sessions=settings.max_demo_sessions)
+        app.add_middleware(SessionStoreMiddleware, store=store, max_sessions=settings.max_demo_sessions)
         app.add_middleware(SessionMiddleware, secret_key=settings.session_secret, max_age=7 * 24 * 60 * 60,
                            same_site="lax", https_only=settings.session_cookie_secure,
                            session_cookie="risklens_session")
@@ -261,7 +277,8 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
     @app.get("/api/v1/health")
     @app.get("/api/health")
     async def health():
-        return {"status": "healthy" if artifact else "model_unavailable", "model_loaded": artifact is not None,
+        return {"status": "healthy", "model_loaded": artifact is not None,
+                "model_status": "available" if artifact else "optional_unavailable",
                 "timestamp": datetime.now(timezone.utc).isoformat(), "detail": model_error}
 
     @app.get("/ready")
@@ -295,6 +312,24 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
             "risk_bands": {"low": "<0.05", "medium": "0.05–0.20", "high": "0.20–0.50", "critical": ">=0.50", "basis": "demonstration policy thresholds"},
         }
 
+    @app.get("/api/v1/capabilities")
+    async def capabilities():
+        assistant_ready = bool(settings.allow_synthetic_llm and settings.llm_base_url and
+                               settings.llm_api_key and settings.llm_model)
+        payment_ready = bool(settings.razorpay_mode == "test" and
+                             settings.razorpay_test_webhook_secret and settings.razorpay_test_read_token)
+        return {
+            "model_available": artifact is not None,
+            "model_status": "available" if artifact else "optional_unavailable",
+            "assistant_available": assistant_ready,
+            "assistant_status": "ready" if assistant_ready else "not_configured_or_disabled",
+            "razorpay_test_available": payment_ready,
+            "session_isolation": session_isolation,
+            "database_engine": "sqlite",
+            "database_mode": "filesystem; requires persistent storage for retention",
+            "trusted_proxy_configured": bool(settings.trusted_proxy_cidrs),
+        }
+
     @app.post("/api/v1/transactions", status_code=201)
     async def create_transaction(payload: ManualTransactionCreate):
         record = payload.model_dump(mode="json")
@@ -310,6 +345,11 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         try:
             saved = store.add_transaction(record)
         except Exception as error:
+            # A concurrent identical retry can pass the initial lookup before the
+            # first request commits; recognize that unique-key collision as replay.
+            existing = store.get_transaction(record["transaction_id"])
+            if existing and {key: existing[key] for key in record} == record:
+                return {"transaction": _public_transaction(existing), "idempotent_replay": True}
             raise HTTPException(409, f"Unable to persist transaction: {type(error).__name__}") from error
         store.audit(None, payload.transaction_id, "transaction_ingested", {"source": "manual"})
         return {"transaction": _public_transaction(saved), "idempotent_replay": False}
@@ -521,15 +561,21 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         store.audit(investigation_id, report["transaction_id"], "assistant_response", {
             "intent": payload.intent, "evidence_ids": result["evidence_ids"],
             "latency_ms": result["latency_ms"], "token_usage": result["token_usage"],
+            "estimated_cost": result.get("estimated_cost"),
         })
         return {"intent": payload.intent, **result}
 
     @app.get("/api/v1/investigations")
-    async def list_investigations(limit: int = Query(100, ge=1, le=500), transaction_id: str | None = None):
-        items = store.list_investigations(limit, transaction_id=transaction_id)
-        total = store.count_investigations(transaction_id=transaction_id)
+    async def list_investigations(
+        limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0),
+        q: str | None = Query(None, max_length=128),
+        status: str = Query("all", pattern="^(all|open|reviewed|escalated)$"),
+        transaction_id: str | None = Query(None, max_length=64),
+    ):
+        items, total = store.search_investigations(limit, offset, q, status, transaction_id)
         return {"items": items, "count": len(items), "total": total,
-                "scope": "newest investigations by creation time; client search and filters apply only to this returned page"}
+                "offset": offset, "limit": limit,
+                "scope": "Search and status filters cover all saved investigations before server-side sorting and pagination."}
 
     @app.get("/api/v1/investigations/{investigation_id}/trace")
     async def investigation_trace(investigation_id: str):
@@ -599,15 +645,11 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
 
     @app.get("/api/v1/simulation/status")
     async def simulation_status():
-        return simulator.for_session(ACTIVE_SESSION_ID.get()).status()
+        return store.simulation_status(settings.demo_seed)
 
     @app.post("/api/v1/simulation/reset")
     async def simulation_reset(scenario: str = Query("burst", pattern="^(burst|routine|explainable|insufficient_history)$"), count: int = Query(36, ge=1, le=500)):
-        active_simulator = simulator.for_session(ACTIVE_SESSION_ID.get())
-        removed = store.reset_simulated_transactions()
-        records = active_simulator.reset(scenario, count)
-        saved = [store.add_transaction(record.model_dump(mode="python")) for record in records]
-        store.audit(None, None, "demo_simulation_seeded", {"scenario": scenario, "count": len(saved), "seed": settings.demo_seed, "removed": removed})
+        saved, status, _removed = store.reset_simulation(settings.demo_seed, scenario, count)
         focus_index = 30 if scenario == "burst" and count > 30 else 35 if scenario in {"explainable", "insufficient_history"} and count > 35 else count - 1
         objectives = {
             "burst": "Inspect elevated same-currency sender velocity and short interarrival times.",
@@ -615,27 +657,25 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
             "explainable": "Compare repeated, stable activity with variation and explicit counter-evidence.",
             "insufficient_history": "Inspect missing prior history, unavailable comparisons, and evidence-based abstention.",
         }
-        return {"status": active_simulator.status(), "inserted": len(saved), "scenario": scenario, "synthetic": True,
-                "focus_transaction_id": records[focus_index].transaction_id,
+        return {"status": status, "inserted": len(saved), "scenario": scenario, "synthetic": True,
+                "focus_transaction_id": saved[focus_index]["transaction_id"],
                 "learning_objective": objectives[scenario]}
 
     @app.post("/api/v1/simulation/start")
     async def simulation_start():
-        return simulator.for_session(ACTIVE_SESSION_ID.get()).start()
+        return store.set_simulation_running(settings.demo_seed, True)
 
     @app.post("/api/v1/simulation/pause")
     async def simulation_pause():
-        return simulator.for_session(ACTIVE_SESSION_ID.get()).pause()
+        return store.set_simulation_running(settings.demo_seed, False)
 
     @app.post("/api/v1/simulation/step")
     async def simulation_step(count: int = Query(5, ge=1, le=50)):
-        active_simulator = simulator.for_session(ACTIVE_SESSION_ID.get())
-        if not active_simulator.running:
-            raise HTTPException(409, "simulation is paused")
-        records = active_simulator.next_batch(count)
-        saved = [store.add_transaction(record.model_dump(mode="python")) for record in records]
-        store.audit(None, None, "demo_simulation_step", {"count": len(saved), "seed": settings.demo_seed})
-        return {"inserted": [_public_transaction(row) for row in saved], "status": active_simulator.status()}
+        try:
+            saved, status = store.advance_simulation(settings.demo_seed, count)
+        except SimulationPausedError as error:
+            raise HTTPException(409, str(error)) from error
+        return {"inserted": [_public_transaction(row) for row in saved], "status": status}
 
     if PUBLIC_PATH.exists():
         app.mount("/", StaticFiles(directory=str(PUBLIC_PATH), html=True), name="frontend")
