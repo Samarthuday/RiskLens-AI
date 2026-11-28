@@ -24,10 +24,12 @@ from app.config import ROOT, get_settings
 from app.database import ACTIVE_SESSION_ID, Store
 from app.features import FEATURE_SCHEMA_VERSION, build_feature_vector
 from app.investigation import investigate
+from app.llm import OpenAICompatibleProvider
 from app.model import compatibility_warnings, explain, load_artifact, predict
 from app.payments import WebhookError, normalize_payment_event, verify_signature
 from app.policy import PolicyCosts, simulate_policy
 from app.schemas import (
+    InvestigationAssistantRequest,
     InvestigationRequest,
     ManualTransactionCreate,
     PolicySimulationRequest,
@@ -313,11 +315,15 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         return {"transaction": _public_transaction(saved), "idempotent_replay": False}
 
     @app.get("/api/v1/transactions")
-    async def list_transactions(limit: int = Query(100, ge=1, le=500)):
-        rows = store.list_transactions(limit)
-        with store.connect() as db:
-            total = db.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
-        return {"items": [_public_transaction(row) for row in rows], "count": len(rows), "total": total}
+    async def list_transactions(
+        limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        q: str | None = Query(None, max_length=128),
+    ):
+        rows, total = store.search_transactions(limit, offset, q)
+        return {"items": [_public_transaction(row) for row in rows], "count": len(rows), "total": total,
+                "offset": offset, "limit": limit,
+                "scope": "Search covers all stored transactions before pagination."}
 
     @app.get("/api/v1/transactions/{transaction_id}")
     async def get_transaction(transaction_id: str):
@@ -370,6 +376,18 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         return {"items": items, "count": len(items), "total": total,
                 "scope": "Razorpay Test Mode fields only; amounts remain in provider currency subunits; no AML probability is produced."}
 
+    @app.get("/api/v1/payments/events")
+    async def razorpay_payment_event_inbox(
+        request: Request,
+        limit: int = Query(100, ge=1, le=500),
+        outcome: str | None = Query(None, max_length=48),
+    ):
+        if not _payment_owner_authorized(request, settings):
+            raise HTTPException(403, "Payment event records require the owner read token.")
+        with store.base_scope():
+            items = store.list_razorpay_event_receipts(limit=limit, outcome=outcome)
+        return {"items": items, "count": len(items), "scope": "newest verified deliveries that were not applied as a fresh lifecycle transition"}
+
     @app.get("/api/v1/payments/{payment_id}/events")
     async def razorpay_payment_events(payment_id: str, request: Request, limit: int = Query(100, ge=1, le=500)):
         if not _payment_owner_authorized(request, settings):
@@ -396,6 +414,10 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         response.set_cookie("risklens_payment_owner", signed, max_age=8 * 60 * 60, httponly=True,
                             secure=settings.session_cookie_secure, samesite="strict", path="/api/v1/payments")
         return response
+
+    @app.get("/api/v1/payments/session")
+    async def payment_owner_session_status(request: Request):
+        return {"authenticated": _payment_owner_authorized(request, settings)}
 
     @app.delete("/api/v1/payments/session")
     async def payment_owner_session_logout():
@@ -458,6 +480,40 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         if report is None:
             raise HTTPException(404, "investigation not found")
         return report
+
+    @app.post("/api/v1/investigations/{investigation_id}/assistant")
+    async def investigation_assistant(investigation_id: str, payload: InvestigationAssistantRequest):
+        report = store.get_investigation(investigation_id)
+        if report is None:
+            raise HTTPException(404, "investigation not found")
+        if report.get("data_mode") != "synthetic_demo":
+            raise HTTPException(422, "The optional assistant is enabled only for synthetic demo investigations.")
+        if not (settings.allow_synthetic_llm and settings.llm_base_url and settings.llm_api_key and settings.llm_model):
+            raise HTTPException(503, "Configure the opt-in synthetic-demo LLM provider to use the investigation assistant.")
+        candidates = [dict(item, category="retrieved evidence") for item in report["evidence"]]
+        for prefix, category, key in (
+            ("SI", "supporting indicator", "supporting_indicators"),
+            ("CE", "counter-evidence", "counter_evidence"),
+            ("MI", "missing information", "missing_information"),
+            ("UN", "unresolved uncertainty", "unresolved_uncertainties"),
+        ):
+            candidates.extend({"evidence_id": f"{prefix}-{index:02d}", "statement": text, "category": category}
+                              for index, text in enumerate(report.get(key, []), start=1))
+        try:
+            result = await asyncio.to_thread(
+                OpenAICompatibleProvider(settings.llm_base_url, settings.llm_api_key, settings.llm_model)
+                .synthesize, candidates, payload.intent,
+            )
+        except Exception as error:
+            store.audit(investigation_id, report["transaction_id"], "assistant_fallback", {
+                "intent": payload.intent, "error_type": type(error).__name__,
+            })
+            raise HTTPException(502, "The assistant could not complete this evidence-selection request.") from error
+        store.audit(investigation_id, report["transaction_id"], "assistant_response", {
+            "intent": payload.intent, "evidence_ids": result["evidence_ids"],
+            "latency_ms": result["latency_ms"], "token_usage": result["token_usage"],
+        })
+        return {"intent": payload.intent, **result}
 
     @app.get("/api/v1/investigations")
     async def list_investigations(limit: int = Query(100, ge=1, le=500), transaction_id: str | None = None):
@@ -537,7 +593,7 @@ def create_app(model_path: Path | None = None, database_path: Path | None = None
         return simulator.for_session(ACTIVE_SESSION_ID.get()).status()
 
     @app.post("/api/v1/simulation/reset")
-    async def simulation_reset(scenario: str = Query("burst", pattern="^(burst|routine)$"), count: int = Query(36, ge=1, le=500)):
+    async def simulation_reset(scenario: str = Query("burst", pattern="^(burst|routine|explainable|insufficient_history)$"), count: int = Query(36, ge=1, le=500)):
         active_simulator = simulator.for_session(ACTIVE_SESSION_ID.get())
         removed = store.reset_simulated_transactions()
         records = active_simulator.reset(scenario, count)

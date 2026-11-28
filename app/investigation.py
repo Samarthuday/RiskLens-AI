@@ -190,7 +190,7 @@ def investigate(store, transaction: dict, artifact: dict | None, request) -> dic
     counter_evidence = []
     if vector["sender_txn_count_24h"] < 5:
         counter_evidence.append("Observed sender velocity is below the demo investigation rule of five prior transactions in 24 hours.")
-    if has_amount_baseline and vector["sender_amount_zscore"] <= 1:
+    if has_amount_baseline and abs(vector["sender_amount_zscore"]) <= 1:
         counter_evidence.append(f"Observed amount is within one standard deviation of the prior same-currency 30-day mean ({len(sender_30_records)} comparable transactions).")
     elif not has_amount_baseline:
         missing.append(f"Amount typicality is not assessable: only {len(sender_30_records)} comparable prior same-currency transactions; at least two with positive variance are required.")

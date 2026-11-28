@@ -34,6 +34,18 @@ def _parse_timestamp(value: str | datetime) -> datetime:
 
 def build_feature_vector(transaction: dict[str, Any], history: list[dict[str, Any]]) -> dict[str, Any]:
     """Recreate current and historical features using only records before this transaction."""
+    def canonical(row: dict[str, Any]) -> dict[str, Any]:
+        normalized = dict(row)
+        for key in ("sender_id", "receiver_id", "sender_location", "receiver_location", "payment_type"):
+            if key in normalized and isinstance(normalized[key], str):
+                normalized[key] = normalized[key].strip()
+        for key in ("payment_currency", "received_currency"):
+            if key in normalized and isinstance(normalized[key], str):
+                normalized[key] = normalized[key].strip().upper()
+        return normalized
+
+    transaction = canonical(transaction)
+    history = [canonical(row) for row in history]
     ts = _parse_timestamp(transaction["timestamp"])
     amt = float(transaction["amount"])
     hour, dow, month = ts.hour, ts.weekday(), ts.month
