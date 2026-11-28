@@ -1276,11 +1276,8 @@ function syncUrlState() {
   history.replaceState(null, "", `${location.pathname}${search}${location.hash}`);
 }
 async function searchTransactionsAcrossStore() {
-  if (state.page === "transactions") {
-    RiskLensQueuePagination.resetQueueSearchPage(state);
-    syncUrlState();
-    return loadQueuePage();
-  }
+  if (state.page === "transactions")
+    return RiskLensQueuePagination.searchQueue({ state, syncUrlState, loadQueuePage });
   const requestId = ++state.searchRequest;
   try {
     const result = await api(transactionRequestUrl(false));
@@ -1296,25 +1293,14 @@ async function searchTransactionsAcrossStore() {
   }
 }
 async function loadQueuePage() {
-  const requestId = ++state.searchRequest;
-  try {
-    let result = await api(transactionRequestUrl(true));
-    if (requestId !== state.searchRequest) return;
-    const lastPage = RiskLensQueuePagination.clampQueuePage(state.tablePage, result.total, 12);
-    if (lastPage !== state.tablePage) {
-      state.tablePage = lastPage;
-      syncUrlState();
-      result = await api(transactionRequestUrl(true));
-      if (requestId !== state.searchRequest) return;
-    }
-    state.transactions = result.items;
-    state.total = result.total;
-    state.transactionFacets = result.facets || state.transactionFacets;
-    syncUrlState();
-    renderPage();
-  } catch (error) {
-    if (requestId === state.searchRequest) toast(`Transaction queue could not load: ${error.message}`, true);
-  }
+  return RiskLensQueuePagination.loadQueuePage({
+    state,
+    api,
+    transactionRequestUrl: () => transactionRequestUrl(true),
+    syncUrlState,
+    renderPage,
+    onError: (error) => toast(`Transaction queue could not load: ${error.message}`, true),
+  });
 }
 let inputDebounce;
 document.addEventListener("input", (event) => {
@@ -1630,7 +1616,7 @@ async function init() {
   state.payment = params.get("payment") || "all";
   state.sort = params.get("sort") || "timestamp";
   state.direction = params.get("direction") === "asc" ? 1 : -1;
-  state.tablePage = Math.max(1, Number(params.get("page") || 1));
+  state.tablePage = RiskLensQueuePagination.parseQueuePage(params.get("page"));
   state.page = pageNames[location.hash.slice(1)]
     ? location.hash.slice(1)
     : "overview";
