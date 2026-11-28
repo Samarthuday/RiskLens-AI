@@ -3,6 +3,6 @@
   "private": true,
   "scripts": {
     "dev": "python scripts/dev.py",
-    "check": "node --check public/app.js"
+    "check": "node --check public/app.js && node --check public/queue-pagination.js && node --test tests/queue_pagination.test.cjs"
   }
 }
