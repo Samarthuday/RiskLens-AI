@@ -47,6 +47,7 @@ class TransactionCreate(BaseModel):
 
 class ManualTransactionCreate(TransactionCreate):
     """External ingestion contract: never invent model-required fields for manual records."""
+    timestamp: datetime
     payment_currency: str = Field(min_length=3, max_length=3)
     received_currency: str = Field(min_length=3, max_length=3)
     sender_location: str = Field(min_length=2, max_length=8)

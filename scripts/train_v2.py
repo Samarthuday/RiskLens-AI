@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import subprocess
+import warnings
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -12,11 +13,12 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, brier_score_loss, log_loss, roc_auc_score
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder
+from sklearn.pipeline import Pipeline, make_pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from xgboost import XGBClassifier
 
 from app.features import FEATURE_SCHEMA_VERSION, MODEL_FEATURES
@@ -239,8 +241,15 @@ def train(features: Path, metadata_path: Path, config_path: Path, artifact_path:
     threshold = threshold_at_alert_budget(validation_probabilities, alert_rate)
     test_probabilities = calibrator.predict(model.predict_proba(x_test)[:, 1])
 
-    baseline = LogisticRegression(max_iter=1000, class_weight="balanced", random_state=int(config["random_state"]))
-    baseline.fit(x_train, y_train)
+    baseline = make_pipeline(
+        StandardScaler(with_mean=False),
+        LogisticRegression(max_iter=3000, class_weight="balanced", random_state=int(config["random_state"])),
+    )
+    with warnings.catch_warnings(record=True) as convergence_warnings:
+        warnings.simplefilter("always", ConvergenceWarning)
+        baseline.fit(x_train, y_train)
+    if any(issubclass(item.category, ConvergenceWarning) for item in convergence_warnings):
+        raise RuntimeError("Scaled logistic baseline did not converge; refusing to report baseline metrics.")
     baseline_calibrator = ProbabilityCalibrator().fit(baseline.predict_proba(x_cal)[:, 1], y_cal)
     baseline_validation_probabilities = baseline_calibrator.predict(baseline.predict_proba(x_validation)[:, 1])
     baseline_threshold = threshold_at_alert_budget(baseline_validation_probabilities, alert_rate)

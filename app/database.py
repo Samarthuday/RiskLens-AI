@@ -3,13 +3,18 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
+from app.simulator import Simulator
 
 ACTIVE_SESSION_ID: ContextVar[str | None] = ContextVar("risklens_session_id", default=None)
+
+
+class SimulationPausedError(RuntimeError):
+    """Raised when a step is requested while a workspace's stream is paused."""
 
 
 class Store:
@@ -109,6 +114,7 @@ class Store:
                     event_id INTEGER PRIMARY KEY AUTOINCREMENT, investigation_id TEXT,
                     transaction_id TEXT, event_type TEXT NOT NULL, details_json TEXT NOT NULL, created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS ix_audit_events_created_at ON audit_events(created_at);
                 CREATE TABLE IF NOT EXISTS predictions (
                     prediction_id INTEGER PRIMARY KEY AUTOINCREMENT, transaction_id TEXT NOT NULL,
                     model_version TEXT NOT NULL, probability REAL NOT NULL, inference_ms REAL NOT NULL, created_at TEXT NOT NULL
@@ -120,6 +126,12 @@ class Store:
                     status_code INTEGER NOT NULL,
                     duration_ms REAL NOT NULL,
                     created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_request_observations_created_at ON request_observations(created_at);
+                CREATE TABLE IF NOT EXISTS simulator_state (
+                    state_key TEXT PRIMARY KEY,
+                    state_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS razorpay_events (
                     provider_event_id TEXT PRIMARY KEY,
@@ -136,6 +148,7 @@ class Store:
                     processing_outcome TEXT NOT NULL DEFAULT 'pending'
                 );
                 CREATE INDEX IF NOT EXISTS ix_razorpay_events_payment ON razorpay_events(payment_id, event_created_at);
+                CREATE INDEX IF NOT EXISTS ix_razorpay_events_received ON razorpay_events(received_at);
                 CREATE TABLE IF NOT EXISTS razorpay_deliveries (
                     delivery_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     provider_event_id TEXT NOT NULL,
@@ -144,6 +157,7 @@ class Store:
                     outcome TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS ix_razorpay_deliveries_event ON razorpay_deliveries(provider_event_id);
+                CREATE INDEX IF NOT EXISTS ix_razorpay_deliveries_received ON razorpay_deliveries(received_at);
                 CREATE TABLE IF NOT EXISTS razorpay_payments (
                     payment_id TEXT PRIMARY KEY,
                     order_id TEXT,
@@ -167,6 +181,89 @@ class Store:
     @staticmethod
     def _iso(value: datetime | None = None) -> str:
         return (value or datetime.now(timezone.utc)).isoformat()
+
+    @staticmethod
+    def _retention_cutoff(days: int) -> str:
+        return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+    @staticmethod
+    def _prune_audit(db: sqlite3.Connection) -> None:
+        cutoff = Store._retention_cutoff(get_settings().audit_retention_days)
+        db.execute("DELETE FROM audit_events WHERE created_at < ?", (cutoff,))
+
+    @staticmethod
+    def _simulator_state_key() -> str:
+        session_id = ACTIVE_SESSION_ID.get()
+        return hashlib.sha256(session_id.encode()).hexdigest() if session_id else "default"
+
+    def _load_simulator(self, db: sqlite3.Connection, seed: int) -> Simulator:
+        row = db.execute("SELECT state_json FROM simulator_state WHERE state_key=?",
+                         (self._simulator_state_key(),)).fetchone()
+        if row is None:
+            return Simulator(seed)
+        return Simulator.from_snapshot(json.loads(row[0]), default_seed=seed)
+
+    def _save_simulator(self, db: sqlite3.Connection, simulator: Simulator) -> None:
+        db.execute("""INSERT INTO simulator_state (state_key,state_json,updated_at) VALUES (?,?,?)
+            ON CONFLICT(state_key) DO UPDATE SET state_json=excluded.state_json,updated_at=excluded.updated_at""",
+                   (self._simulator_state_key(), json.dumps(simulator.snapshot()), self._iso()))
+
+    @staticmethod
+    def _insert_simulated_transaction(db: sqlite3.Connection, record: dict[str, Any]) -> dict[str, Any]:
+        row = dict(record)
+        timestamp = row["timestamp"]
+        row["timestamp"] = timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
+        row["created_at"] = Store._iso()
+        db.execute("""INSERT INTO transactions (transaction_id,timestamp,sender_id,receiver_id,amount,
+            payment_currency,received_currency,sender_location,receiver_location,payment_type,description,source,created_at)
+            VALUES (:transaction_id,:timestamp,:sender_id,:receiver_id,:amount,:payment_currency,:received_currency,
+            :sender_location,:receiver_location,:payment_type,:description,:source,:created_at)""", row)
+        return row
+
+    def simulation_status(self, seed: int) -> dict[str, Any]:
+        with self.connect() as db:
+            return self._load_simulator(db, seed).status()
+
+    def set_simulation_running(self, seed: int, running: bool) -> dict[str, Any]:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            simulator = self._load_simulator(db, seed)
+            status = simulator.start() if running else simulator.pause()
+            self._save_simulator(db, simulator)
+            return status
+
+    def reset_simulation(self, seed: int, scenario: str, count: int) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            old_ids = [row[0] for row in db.execute("SELECT transaction_id FROM transactions WHERE source='simulator'")]
+            if old_ids:
+                marks = ",".join("?" for _ in old_ids)
+                db.execute(f"DELETE FROM investigations WHERE transaction_id IN ({marks})", old_ids)
+                db.execute(f"DELETE FROM predictions WHERE transaction_id IN ({marks})", old_ids)
+                db.execute(f"DELETE FROM transactions WHERE transaction_id IN ({marks})", old_ids)
+            simulator = Simulator(seed)
+            records = simulator.reset(scenario, count)
+            inserted = [self._insert_simulated_transaction(db, row.model_dump(mode="python")) for row in records]
+            self._save_simulator(db, simulator)
+            db.execute("INSERT INTO audit_events (event_type,details_json,created_at) VALUES (?,?,?)",
+                       ("demo_simulation_seeded", json.dumps({"scenario": scenario, "count": len(inserted), "seed": seed,
+                                                              "removed": len(old_ids)}), self._iso()))
+            self._prune_audit(db)
+            return inserted, simulator.status(), len(old_ids)
+
+    def advance_simulation(self, seed: int, count: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            simulator = self._load_simulator(db, seed)
+            if not simulator.running:
+                raise SimulationPausedError("simulation is paused")
+            records = simulator.next_batch(count)
+            inserted = [self._insert_simulated_transaction(db, row.model_dump(mode="python")) for row in records]
+            self._save_simulator(db, simulator)
+            db.execute("INSERT INTO audit_events (event_type,details_json,created_at) VALUES (?,?,?)",
+                       ("demo_simulation_step", json.dumps({"count": len(inserted), "seed": seed}), self._iso()))
+            self._prune_audit(db)
+            return inserted, simulator.status()
 
     def add_transaction(self, payload: dict[str, Any]) -> dict[str, Any]:
         row = dict(payload)
@@ -362,6 +459,33 @@ class Store:
                 return int(db.execute("SELECT COUNT(*) FROM investigations WHERE transaction_id=?", (transaction_id,)).fetchone()[0])
             return int(db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0])
 
+    def search_investigations(self, limit: int = 100, offset: int = 0, query: str | None = None,
+                              status: str = "all", transaction_id: str | None = None) -> tuple[list[dict[str, Any]], int]:
+        predicates: list[str] = []
+        params: list[Any] = []
+        if transaction_id:
+            predicates.append("i.transaction_id=?")
+            params.append(transaction_id)
+        if query and query.strip():
+            pattern = f"%{query.strip()}%"
+            predicates.append("(i.investigation_id LIKE ? OR i.transaction_id LIKE ? OR t.sender_id LIKE ? OR t.receiver_id LIKE ? OR json_extract(i.report_json,'$.analyst_note') LIKE ?)")
+            params.extend((pattern, pattern, pattern, pattern, pattern))
+        status_predicates = {
+            "open": "json_extract(i.report_json,'$.status')='open'",
+            "reviewed": "json_extract(i.report_json,'$.status')='reviewed'",
+            "escalated": "json_extract(i.report_json,'$.review_decision')='escalated'",
+        }
+        if status in status_predicates:
+            predicates.append(status_predicates[status])
+        where = " WHERE " + " AND ".join(predicates) if predicates else ""
+        joins = "FROM investigations i JOIN transactions t ON t.transaction_id=i.transaction_id"
+        with self.connect() as db:
+            total = db.execute("SELECT COUNT(*) " + joins + where, params).fetchone()[0]
+            rows = db.execute("SELECT i.report_json " + joins + where +
+                              " ORDER BY i.created_at DESC,i.investigation_id DESC LIMIT ? OFFSET ?",
+                              (*params, limit, offset)).fetchall()
+        return [json.loads(row["report_json"]) for row in rows], int(total)
+
     def investigation_trace(self, investigation_id: str) -> list[dict[str, Any]]:
         with self.connect() as db:
             rows = db.execute("SELECT event_id,event_type,details_json,created_at FROM audit_events WHERE investigation_id=? ORDER BY event_id", (investigation_id,)).fetchall()
@@ -382,6 +506,7 @@ class Store:
             db.execute("UPDATE investigations SET report_json=? WHERE investigation_id=?", (json.dumps(report), investigation_id))
             db.execute("INSERT INTO audit_events (investigation_id,transaction_id,event_type,details_json,created_at) VALUES (?,?,?,?,?)",
                        (investigation_id, report["transaction_id"], "human_review_recorded", json.dumps(review), reviewed_at))
+            self._prune_audit(db)
         return report
 
     def update_investigation(self, report: dict[str, Any]) -> None:
@@ -391,6 +516,7 @@ class Store:
     def audit(self, investigation_id: str | None, transaction_id: str | None, event_type: str, details: dict[str, Any]) -> None:
         with self.connect() as db:
             db.execute("INSERT INTO audit_events (investigation_id,transaction_id,event_type,details_json,created_at) VALUES (?,?,?,?,?)", (investigation_id, transaction_id, event_type, json.dumps(details), self._iso()))
+            self._prune_audit(db)
 
     def record_prediction(self, transaction_id: str, model_version: str, probability: float, inference_ms: float) -> None:
         with self.connect() as db:
@@ -400,12 +526,19 @@ class Store:
         with self.connect() as db:
             db.execute("INSERT INTO request_observations (route,status_code,duration_ms,created_at) VALUES (?,?,?,?)",
                        (route, status_code, duration_ms, self._iso()))
+            cutoff = self._retention_cutoff(get_settings().request_observation_retention_days)
+            db.execute("DELETE FROM request_observations WHERE created_at < ?", (cutoff,))
 
     def accept_razorpay_event(self, event: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         """Atomically deduplicate a verified provider event and advance its payment view."""
         event_created_at = datetime.fromtimestamp(event["event_created_at"], timezone.utc).isoformat()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            event_cutoff = self._retention_cutoff(get_settings().razorpay_event_retention_days)
+            db.execute("DELETE FROM razorpay_deliveries WHERE received_at < ?", (event_cutoff,))
+            db.execute("DELETE FROM razorpay_events WHERE received_at < ?", (event_cutoff,))
+            snapshot_cutoff = self._retention_cutoff(get_settings().razorpay_snapshot_retention_days)
+            db.execute("DELETE FROM razorpay_payments WHERE latest_received_at < ?", (snapshot_cutoff,))
             previous = db.execute("SELECT * FROM razorpay_events WHERE provider_event_id=?",
                                   (event["provider_event_id"],)).fetchone()
             if previous:
@@ -551,8 +684,13 @@ class Store:
             investigation_latencies = [row[0] for row in db.execute("SELECT CAST(json_extract(report_json,'$.latency_ms') AS REAL) FROM investigations ORDER BY CAST(json_extract(report_json,'$.latency_ms') AS REAL)") if row[0] is not None]
             events = db.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0]
             tool_failures = db.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='tool_invocation' AND json_extract(details_json,'$.success')=0").fetchone()[0]
-            llm_fallbacks = db.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='llm_fallback'").fetchone()[0]
-            llm_stats = db.execute("SELECT COALESCE(SUM(CAST(json_extract(report_json,'$.llm_token_usage') AS INTEGER)),0), COALESCE(SUM(CAST(json_extract(report_json,'$.llm_estimated_cost') AS REAL)),0) FROM investigations").fetchone()
+            llm_fallbacks = db.execute("SELECT COUNT(*) FROM audit_events WHERE event_type IN ('llm_fallback','assistant_fallback')").fetchone()[0]
+            assistant_stats = db.execute("""SELECT COUNT(*) AS call_count,
+                SUM(CASE WHEN json_type(details_json,'$.token_usage') IN ('integer','real') THEN CAST(json_extract(details_json,'$.token_usage') AS INTEGER) ELSE 0 END) AS tokens,
+                SUM(CASE WHEN json_type(details_json,'$.token_usage') IN ('integer','real') THEN 1 ELSE 0 END) AS known_token_count,
+                SUM(CASE WHEN json_type(details_json,'$.estimated_cost') IN ('integer','real') THEN CAST(json_extract(details_json,'$.estimated_cost') AS REAL) ELSE 0 END) AS known_cost_sum,
+                SUM(CASE WHEN json_type(details_json,'$.estimated_cost') IN ('integer','real') THEN 1 ELSE 0 END) AS known_cost_count
+                FROM audit_events WHERE event_type='assistant_response'""").fetchone()
             abstentions = db.execute("SELECT COUNT(*) FROM investigations WHERE json_extract(report_json,'$.model_risk_probability') IS NULL").fetchone()[0]
             request_row = db.execute("SELECT COUNT(*) AS count, SUM(CASE WHEN status_code >= 500 THEN 1 ELSE 0 END) AS failures FROM request_observations").fetchone()
             request_latencies = [row[0] for row in db.execute("SELECT duration_ms FROM request_observations WHERE route='/api/v1/investigations' ORDER BY duration_ms")]
@@ -561,7 +699,11 @@ class Store:
         request_failures = request_row["failures"] or 0
         full_flow_p95_index = min(len(request_latencies) - 1, int(len(request_latencies) * 0.95)) if request_latencies else None
         full_flow_p50_index = int((len(request_latencies) - 1) * 0.5) if request_latencies else None
-        return {"predictions_recorded": row["count"], "unique_scored_transactions": unique_scored, "unique_transactions_scored": unique_scored, "transaction_count": total, "investigation_count": cases, "reviewed_case_count": reviewed_cases, "reviewed_cases": reviewed_cases, "open_case_count": open_cases, "open_cases": open_cases, "escalated_cases": escalated_cases, "abstention_count": abstentions, "investigation_latency_p95_ms": investigation_latencies[p95_index] if p95_index is not None else None, "full_flow_investigation_p50_ms": request_latencies[full_flow_p50_index] if full_flow_p50_index is not None else None, "full_flow_investigation_p95_ms": request_latencies[full_flow_p95_index] if full_flow_p95_index is not None else None, "request_count": request_count, "request_failure_count": request_failures, "request_failure_rate": request_failures / request_count if request_count else None, "tool_failure_count": tool_failures, "llm_fallback_count": llm_fallbacks, "llm_token_usage": llm_stats[0], "llm_estimated_cost": llm_stats[1], "audit_event_count": events, "mean_inference_ms": row["mean_ms"], "max_inference_ms": row["max_ms"], "label_monitoring": "unavailable: no adjudicated outcome labels recorded"}
+        call_count = assistant_stats["call_count"] or 0
+        attempt_count = call_count + llm_fallbacks
+        token_known = assistant_stats["known_token_count"] or 0
+        cost_known = assistant_stats["known_cost_count"] or 0
+        return {"predictions_recorded": row["count"], "unique_scored_transactions": unique_scored, "unique_transactions_scored": unique_scored, "transaction_count": total, "investigation_count": cases, "reviewed_case_count": reviewed_cases, "reviewed_cases": reviewed_cases, "open_case_count": open_cases, "open_cases": open_cases, "escalated_cases": escalated_cases, "abstention_count": abstentions, "investigation_latency_p95_ms": investigation_latencies[p95_index] if p95_index is not None else None, "full_flow_investigation_p50_ms": request_latencies[full_flow_p50_index] if full_flow_p50_index is not None else None, "full_flow_investigation_p95_ms": request_latencies[full_flow_p95_index] if full_flow_p95_index is not None else None, "request_count": request_count, "request_failure_count": request_failures, "request_failure_rate": request_failures / request_count if request_count else None, "tool_failure_count": tool_failures, "llm_attempt_count": attempt_count, "llm_call_count": call_count, "llm_fallback_count": llm_fallbacks, "llm_token_usage": assistant_stats["tokens"] if token_known else None, "llm_token_usage_status": "not_measured" if not attempt_count else "measured" if token_known == attempt_count else "partial_or_unknown", "llm_estimated_cost": assistant_stats["known_cost_sum"] if attempt_count and cost_known == attempt_count else None, "llm_cost_status": "not_measured" if not attempt_count else "measured" if cost_known == attempt_count else "unknown_or_partial", "audit_event_count": events, "mean_inference_ms": row["mean_ms"], "max_inference_ms": row["max_ms"], "label_monitoring": "unavailable: no adjudicated outcome labels recorded"}
 
     def reset_simulated_transactions(self) -> int:
         with self.connect() as db:
