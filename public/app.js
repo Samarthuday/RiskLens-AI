@@ -75,6 +75,9 @@ const state = {
   paymentError: "",
   metrics: {},
   meta: null,
+  health: null,
+  readiness: null,
+  capabilities: null,
   drift: null,
   simulation: { running: false, scenario: "burst" },
   total: 0,
@@ -92,6 +95,7 @@ const state = {
   caseQuery: "",
   caseStatus: "all",
   casePage: 1,
+  caseSearchRequest: 0,
   chartCurrency: "",
   drawer: null,
   drawerTab: "evidence",
@@ -131,6 +135,16 @@ function dateTime(value) {
         minute: "2-digit",
         timeZone: "UTC",
       }) + " UTC";
+}
+function elapsedAge(value, now = Date.now()) {
+  const created = new Date(value).valueOf();
+  if (!Number.isFinite(created)) return "Unavailable";
+  const minutes = Math.max(0, Math.floor((now - created) / 60_000));
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ${minutes % 60}m`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ${hours % 24}h`;
 }
 function timeOnly(value) {
   return new Date(value).toLocaleTimeString("en-GB", {
@@ -231,7 +245,8 @@ function stat(title, value, note, name = "chart") {
   return `<article class="card stat"><div class="stat-top"><span>${title}</span><span class="stat-icon">${icon(name)}</span></div><div class="stat-value">${value}</div><div class="stat-note">${note}</div></article>`;
 }
 function streamControls() {
-  return `<select id="scenario-select" aria-label="Demo scenario"><option value="burst" ${state.simulation.scenario === "burst" ? "selected" : ""}>Unusual transaction burst</option><option value="routine" ${state.simulation.scenario === "routine" ? "selected" : ""}>Routine activity</option><option value="explainable" ${state.simulation.scenario === "explainable" ? "selected" : ""}>Unusual but explainable activity</option><option value="insufficient_history" ${state.simulation.scenario === "insufficient_history" ? "selected" : ""}>Insufficient history</option></select><button class="button" data-action="reset" title="Reset simulated transactions and their cases">${icon("refresh")}Reset</button><button class="button primary" data-action="stream">${icon(state.streamTimer ? "pause" : "play")}${state.streamTimer ? "Pause stream" : "Start stream"}</button>`;
+  const running = state.streamTimer || state.simulation.running;
+  return `<select id="scenario-select" aria-label="Demo scenario"><option value="burst" ${state.simulation.scenario === "burst" ? "selected" : ""}>Unusual transaction burst</option><option value="routine" ${state.simulation.scenario === "routine" ? "selected" : ""}>Routine activity</option><option value="explainable" ${state.simulation.scenario === "explainable" ? "selected" : ""}>Unusual but explainable activity</option><option value="insufficient_history" ${state.simulation.scenario === "insufficient_history" ? "selected" : ""}>Insufficient history</option></select><button class="button" data-action="reset" title="Reset simulated transactions and their cases">${icon("refresh")}Reset</button><button class="button primary" data-action="stream">${icon(running ? "pause" : "play")}${running ? "Pause stream" : "Start stream"}</button>`;
 }
 function renderOverview() {
   const m = state.metrics;
@@ -420,25 +435,15 @@ function renderTransactionTable(compact = false) {
           )
           .join("")}</select>`
       : ""
-  }</div><div class="table-scroll"><table><thead><tr><th scope="col">Transaction ID</th><th scope="col"><button data-sort="timestamp">Event time ${icon("sort")}</button></th><th scope="col">Sender / Receiver</th><th scope="col"><button data-sort="amount">Amount ${icon("sort")}</button></th><th scope="col"><button data-sort="risk">Model probability ${icon("sort")}</button></th><th scope="col"><button data-sort="case_age">Case age ${icon("sort")}</button></th><th scope="col"><button data-sort="review_state">Review state ${icon("sort")}</button></th><th scope="col">Reason for attention</th><th scope="col"><span class="screen-reader">Actions</span></th></tr></thead><tbody>${displayed.map((t) => `<tr><td><button class="txn-link" data-transaction="${esc(t.transaction_id)}">${esc(t.transaction_id)}</button><span class="cell-secondary">${esc(t.payment_type)}</span></td><td>${esc(timeOnly(t.timestamp))}<span class="cell-secondary">${esc(new Date(t.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" }))} · UTC</span></td><td><div class="party-cell"><span class="party-avatar">${esc(t.sender_id.slice(-2))}</span><div><span class="party-name">${esc(t.sender_id)}</span><span class="cell-secondary">to ${esc(t.receiver_id)}</span></div></div></td><td class="amount-cell">${amount(t.amount)}<span class="currency-text">${esc(t.payment_currency)}</span></td><td>${scoreCell(t)}</td><td>${t.case_created_at ? esc(dateTime(t.case_created_at)) : latestCase(t.transaction_id) ? esc(dateTime(latestCase(t.transaction_id).created_at)) : "—"}</td><td>${statusBadge(t)}</td><td>${esc(attentionReason(t))}</td><td><button class="icon-button" data-transaction="${esc(t.transaction_id)}" aria-label="Investigate ${esc(t.transaction_id)}">${icon("chevron")}</button></td></tr>`).join("") || `<tr><td colspan="10">${state.transactions.length ? empty("No matching transactions", "Try another search or clear your filters.", `<button class="button" data-action="clear-filters">Clear filters</button>`) : empty("Ready for your first transaction", "Load a reproducible synthetic scenario to explore the workspace.", `<button class="button primary" data-action="seed">Load sample activity</button>`)}</td></tr>`}</tbody></table></div><div class="table-pagination"><span>${rows.length ? `${(state.tablePage - 1) * pageSize + 1}–${Math.min(state.tablePage * pageSize, resultCount)} of ${number(resultCount)} transactions` : "0 transactions"}${compact && state.total > state.transactions.length ? ` · latest ${state.transactions.length} of ${number(state.total)} stored` : ""}</span><div class="pagination-buttons"><button class="icon-button" data-table-page="-1" aria-label="Previous page" ${state.tablePage === 1 ? "disabled" : ""}>${icon("left")}</button><span>${state.tablePage} / ${maxPage}</span><button class="icon-button" data-table-page="1" aria-label="Next page" ${state.tablePage === maxPage ? "disabled" : ""}>${icon("chevron")}</button></div></div></article>`;
+  }</div><div class="table-scroll"><table><thead><tr><th scope="col">Transaction ID</th><th scope="col"><button data-sort="timestamp">Event time ${icon("sort")}</button></th><th scope="col">Sender / Receiver</th><th scope="col"><button data-sort="amount">Amount ${icon("sort")}</button></th><th scope="col"><button data-sort="risk">Model probability ${icon("sort")}</button></th><th scope="col"><button data-sort="case_age">Case age ${icon("sort")}</button></th><th scope="col"><button data-sort="review_state">Review state ${icon("sort")}</button></th><th scope="col">Reason for attention</th><th scope="col"><span class="screen-reader">Actions</span></th></tr></thead><tbody>${displayed.map((t) => { const createdAt = t.case_created_at || latestCase(t.transaction_id)?.created_at; return `<tr><td><button class="txn-link" data-transaction="${esc(t.transaction_id)}">${esc(t.transaction_id)}</button><span class="cell-secondary">${esc(t.payment_type)}</span></td><td>${esc(timeOnly(t.timestamp))}<span class="cell-secondary">${esc(new Date(t.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" }))} · UTC</span></td><td><div class="party-cell"><span class="party-avatar">${esc(t.sender_id.slice(-2))}</span><div><span class="party-name">${esc(t.sender_id)}</span><span class="cell-secondary">to ${esc(t.receiver_id)}</span></div></div></td><td class="amount-cell">${amount(t.amount)}<span class="currency-text">${esc(t.payment_currency)}</span></td><td>${scoreCell(t)}</td><td>${createdAt ? `<span title="${esc(dateTime(createdAt))}">${esc(elapsedAge(createdAt))}</span><span class="cell-secondary">Opened ${esc(dateTime(createdAt))}</span>` : "—"}</td><td>${statusBadge(t)}</td><td>${esc(attentionReason(t))}</td><td><button class="icon-button" data-transaction="${esc(t.transaction_id)}" aria-label="Investigate ${esc(t.transaction_id)}">${icon("chevron")}</button></td></tr>`; }).join("") || `<tr><td colspan="10">${state.transactions.length ? empty("No matching transactions", "Try another search or clear your filters.", `<button class="button" data-action="clear-filters">Clear filters</button>`) : empty("Ready for your first transaction", "Load a reproducible synthetic scenario to explore the workspace.", `<button class="button primary" data-action="seed">Load sample activity</button>`)}</td></tr>`}</tbody></table></div><div class="table-pagination"><span>${rows.length ? `${(state.tablePage - 1) * pageSize + 1}–${Math.min(state.tablePage * pageSize, resultCount)} of ${number(resultCount)} transactions` : "0 transactions"}${compact && state.total > state.transactions.length ? ` · latest ${state.transactions.length} of ${number(state.total)} stored` : ""}</span><div class="pagination-buttons"><button class="icon-button" data-table-page="-1" aria-label="Previous page" ${state.tablePage === 1 ? "disabled" : ""}>${icon("left")}</button><span>${state.tablePage} / ${maxPage}</span><button class="icon-button" data-table-page="1" aria-label="Next page" ${state.tablePage === maxPage ? "disabled" : ""}>${icon("chevron")}</button></div></div></article>`;
 }
 function renderModelCard() {
   const loaded = state.meta?.runtime_model_loaded;
   return `<article class="card"><div class="card-head"><div><h2>Model readiness</h2><p>Transparent by design</p></div>${badge(loaded ? "Model loaded" : "Evidence mode", loaded ? "green" : "neutral")}</div><div class="model-callout"><span data-icon="${loaded ? "shield" : "layers"}"></span><div><h3>${loaded ? "Research model connected" : "Start with the evidence"}</h3><p>${loaded ? "Scores are generated by the installed research model. Inspect its version, provenance, and limitations before interpreting predictions." : "Investigate activity, inspect historical signals, and record analyst reviews. Model probabilities and SHAP become available when a compatible artifact is installed."}</p><button class="button small" data-nav="research">View research foundation ${icon("book")}</button></div></div></article>`;
 }
 function renderCases() {
-  const rows = state.cases.filter(
-    (c) =>
-      (state.caseStatus === "all" ||
-        (state.caseStatus === "escalated"
-          ? c.review_decision === "escalated"
-          : c.status === state.caseStatus)) &&
-      (!state.caseQuery ||
-        [c.investigation_id, c.transaction_id, c.analyst_note || ""].some((v) =>
-          v.toLowerCase().includes(state.caseQuery.toLowerCase()),
-        )),
-  );
-  const maxPage = Math.max(1, Math.ceil(rows.length / 12));
+  const rows = state.cases;
+  const maxPage = Math.max(1, Math.ceil(state.caseTotal / 12));
   state.casePage = Math.min(state.casePage, maxPage);
   return (
     heading(
@@ -446,7 +451,7 @@ function renderCases() {
       "Evidence, decisions, and context — kept together.",
       `<button class="button" data-nav="transactions">${icon("plus")}Investigate a transaction</button>`,
     ) +
-    `<div class="stats-grid">${stat("Saved investigations", number(state.metrics.investigation_count), "Persisted evidence reports", "briefcase")}${stat("Awaiting review", number(state.metrics.open_cases), "Ready for an analyst decision", "clock")}${stat("Reviewed", number(state.metrics.reviewed_cases), "Includes escalated cases", "check")}${stat("Escalated", number(state.metrics.escalated_cases), "Flagged for further investigation", "shield")}</div><article class="card table-card"><div class="table-heading"><h2>Latest ${number(Math.min(500, state.caseTotal))} investigations <span class="count-chip">${rows.length}</span></h2></div><p class="card-foot">Showing the newest 500 of ${number(state.caseTotal)} cases. Search and filters apply to this recent window; older cases may not appear.</p><div class="toolbar"><div class="search-input"><span data-icon="search"></span><label for="case-search" class="screen-reader">Search cases</label><input id="case-search" type="search" placeholder="Search cases or analyst notes…" value="${esc(state.caseQuery)}"></div><select id="case-filter" aria-label="Filter cases">${[
+    `<div class="stats-grid">${stat("Saved investigations", number(state.metrics.investigation_count), "Persisted evidence reports", "briefcase")}${stat("Awaiting review", number(state.metrics.open_cases), "Ready for an analyst decision", "clock")}${stat("Reviewed", number(state.metrics.reviewed_cases), "Includes escalated cases", "check")}${stat("Escalated", number(state.metrics.escalated_cases), "Flagged for further investigation", "shield")}</div><article class="card table-card"><div class="table-heading"><h2>Case inbox <span class="count-chip">${number(state.caseTotal)}</span></h2></div><p class="card-foot">Search and status filters cover the full saved case history.</p><div class="toolbar"><div class="search-input"><span data-icon="search"></span><label for="case-search" class="screen-reader">Search cases</label><input id="case-search" type="search" placeholder="Search cases, transactions, accounts, or analyst notes…" value="${esc(state.caseQuery)}"></div><select id="case-filter" aria-label="Filter cases">${[
       ["all", "All cases"],
       ["open", "Awaiting review"],
       ["reviewed", "Reviewed"],
@@ -467,7 +472,7 @@ function renderCases() {
         )
         .join("") ||
       `<tr><td colspan="6">${empty("No cases here yet", "Open a transaction to start an investigation, or change your search.")}</td></tr>`
-    }</tbody></table></div><div class="table-pagination"><span>${number(rows.length)} matching cases · latest ${state.cases.length} loaded</span><div class="pagination-buttons"><button class="icon-button" data-case-page="-1" ${state.casePage === 1 ? "disabled" : ""} aria-label="Previous cases">${icon("left")}</button><span>${state.casePage} / ${maxPage}</span><button class="icon-button" data-case-page="1" ${state.casePage === maxPage ? "disabled" : ""} aria-label="Next cases">${icon("chevron")}</button></div></div></article>`
+    }</tbody></table></div><div class="table-pagination"><span>${state.caseTotal ? `${(state.casePage - 1) * 12 + 1}–${Math.min(state.casePage * 12, state.caseTotal)} of ${number(state.caseTotal)} matching cases` : "0 matching cases"}</span><div class="pagination-buttons"><button class="icon-button" data-case-page="-1" ${state.casePage === 1 ? "disabled" : ""} aria-label="Previous cases">${icon("left")}</button><span>${state.casePage} / ${maxPage}</span><button class="icon-button" data-case-page="1" ${state.casePage === maxPage ? "disabled" : ""} aria-label="Next cases">${icon("chevron")}</button></div></div></article>`
   );
 }
 function renderPayments() {
@@ -579,14 +584,18 @@ function renderPolicyResult() {
 function renderMonitoring() {
   const m = state.metrics,
     loaded = state.meta?.runtime_model_loaded,
-    d = state.drift;
+    d = state.drift,
+    healthStatus = !state.health ? badge("Unknown", "neutral") : state.health.status === "healthy" ? badge("Healthy", "green") : badge("Unavailable", "red"),
+    storageStatus = !state.readiness ? badge("Unknown", "neutral") : state.readiness.database === "available" ? badge("Available", "green") : badge("Unavailable", "red"),
+    assistantStatus = !state.capabilities ? badge("Unknown", "neutral") : state.capabilities.assistant_available ? badge("Ready", "green") : badge("Not configured", "neutral"),
+    paymentStatus = !state.capabilities ? badge("Unknown", "neutral") : state.capabilities.razorpay_test_available ? badge("Test Mode ready", "amber") : badge("Not configured", "neutral");
   return (
     heading(
       "System health",
       "Measured application activity, with clear availability boundaries.",
       `<button class="button" data-action="refresh">${icon("refresh")}Refresh checks</button>`,
     ) +
-    `<div class="stats-grid">${stat("Inference calls", number(m.predictions_recorded), `${number(m.unique_transactions_scored)} unique transactions`, "pulse")}${stat("Inference p50", m.latency_p50_ms === null ? "—" : `${numeric(m.latency_p50_ms).toFixed(1)} ms`, "Model inference only", "clock")}${stat("Inference p95", m.latency_p95_ms === null ? "—" : `${numeric(m.latency_p95_ms).toFixed(1)} ms`, "Model inference only", "chart")}${stat("Investigation p95", m.full_flow_investigation_p95_ms == null ? "—" : `${numeric(m.full_flow_investigation_p95_ms).toFixed(1)} ms`, "Full API request · ${number(m.request_count)} observations", "clock")}${stat("Request failures", m.request_failure_rate == null ? "—" : `${(m.request_failure_rate * 100).toFixed(1)}%`, `${number(m.request_failure_count)} HTTP 5xx`, "info")}${stat("Tool failures", number(m.tool_failure_count), `${number(m.llm_fallback_count)} narrative fallbacks`, "file")}${stat("Abstentions", number(m.abstention_count), "No compatible model probability", "shield")}${stat("Audit events", number(m.audit_event_count), "Recorded workflow activity", "file")}</div><div class="section-grid"><article class="card"><div class="card-head"><div><h2>Service readiness</h2><p>Current runtime state</p></div></div><div class="status-list"><div class="status-row"><span>Application API</span>${badge("Connected", "green")}</div><div class="status-row"><span>Transaction storage</span>${badge("Available", "green")}</div><div class="status-row"><span>Model inference</span>${badge(loaded ? "Available" : "Not configured", loaded ? "green" : "neutral")}</div><div class="status-row"><span>Outcome labels</span>${badge("Not available")}</div><div class="status-row"><span>Simulation</span>${badge(state.streamTimer ? "Streaming" : "Paused", state.streamTimer ? "green" : "neutral")}</div></div></article><article class="card"><div class="card-head"><div><h2>Score-distribution drift</h2><p>Shift is a signal, not proof of model degradation.</p></div></div><div class="padded">${d?.status === "measured" ? `<div class="stat-value">${d.population_stability_index.toFixed(3)}</div><p class="prose">Population Stability Index across ${d.observations} inference observations.</p>${badge(d.drift_alert ? "Shift threshold exceeded" : "Below shift threshold", d.drift_alert ? "amber" : "green")}` : empty(d?.status === "insufficient_sample" ? "More observations needed" : "Drift comparison unavailable", d?.detail || `At least ${d?.minimum_observations || 20} observations and a compatible model baseline are required.`)}<div class="assumption">No fraud accuracy or loss-reduction metrics are inferred from an unlabeled synthetic stream.</div></div></article></div><div class="bottom-grid">${renderModelCard()}<article class="card padded prose"><h3 style="margin-top:0">Operational scope</h3><p>Each browser session has its own synthetic database and simulator. Sessions expire and are unauthenticated demos, not payment-control accounts.</p><a class="button" href="/api/docs" target="_blank" rel="noopener">${icon("file")}Open API documentation</a></article></div>`
+    `<div class="stats-grid">${stat("Inference calls", number(m.predictions_recorded), `${number(m.unique_transactions_scored)} unique transactions`, "pulse")}${stat("Inference p50", m.latency_p50_ms == null ? "—" : `${numeric(m.latency_p50_ms).toFixed(1)} ms`, "Model inference only", "clock")}${stat("Inference p95", m.latency_p95_ms == null ? "—" : `${numeric(m.latency_p95_ms).toFixed(1)} ms`, "Model inference only", "chart")}${stat("Investigation p95", m.full_flow_investigation_p95_ms == null ? "—" : `${numeric(m.full_flow_investigation_p95_ms).toFixed(1)} ms`, `Full API request · ${number(m.request_count)} observations`, "clock")}${stat("Request failures", m.request_failure_rate == null ? "—" : `${(m.request_failure_rate * 100).toFixed(1)}%`, `${number(m.request_failure_count)} HTTP 5xx`, "info")}${stat("Assistant attempts", number(m.llm_attempt_count), `${number(m.llm_fallback_count)} failed or unavailable`, "spark")}${stat("Assistant tokens", m.llm_token_usage == null ? "—" : number(m.llm_token_usage), m.llm_token_usage_status || "No calls recorded", "file")}${stat("Assistant cost", m.llm_estimated_cost == null ? "Unknown" : String(m.llm_estimated_cost), m.llm_cost_status || "No calls recorded", "info")}</div><div class="section-grid"><article class="card"><div class="card-head"><div><h2>Service readiness</h2><p>Live checks from the most recent refresh</p></div></div><div class="status-list"><div class="status-row"><span>Application API</span>${healthStatus}</div><div class="status-row"><span>Transaction storage</span>${storageStatus}</div><div class="status-row"><span>Model inference</span>${badge(loaded ? "Available" : "Not configured", loaded ? "green" : "neutral")}</div><div class="status-row"><span>Investigation assistant</span>${assistantStatus}</div><div class="status-row"><span>Razorpay Test Mode</span>${paymentStatus}</div><div class="status-row"><span>Outcome labels</span>${badge("Not available")}</div><div class="status-row"><span>Simulation</span>${badge(state.simulation.running ? "Running" : "Paused", state.simulation.running ? "green" : "neutral")}</div></div>${state.readiness?.ready === false ? `<p class="assumption" role="alert">Storage readiness failed: ${esc(state.readiness.detail || "The backend did not pass its storage check.")}</p>` : ""}</article><article class="card"><div class="card-head"><div><h2>Score-distribution drift</h2><p>Shift is a signal, not proof of model degradation.</p></div></div><div class="padded">${d?.status === "measured" ? `<div class="stat-value">${d.population_stability_index.toFixed(3)}</div><p class="prose">Population Stability Index across ${d.observations} inference observations.</p>${badge(d.drift_alert ? "Shift threshold exceeded" : "Below shift threshold", d.drift_alert ? "amber" : "green")}` : empty(d?.status === "insufficient_sample" ? "More observations needed" : "Drift comparison unavailable", d?.detail || `At least ${d?.minimum_observations || 20} observations and a compatible model baseline are required.`)}<div class="assumption">No fraud accuracy or loss-reduction metrics are inferred from an unlabeled synthetic stream.</div></div></article></div><div class="bottom-grid">${renderModelCard()}<article class="card padded prose"><h3 style="margin-top:0">Operational scope</h3><p>Each browser session has its own synthetic database and persisted simulator state. SQLite requires a persistent volume and a single backend instance for this demo deployment. Sessions expire and are unauthenticated demos, not payment-control accounts.</p><a class="button" href="/api/docs" target="_blank" rel="noopener">${icon("file")}Open API documentation</a></article></div>`
   );
 }
 function renderResearch() {
@@ -666,6 +675,7 @@ function navigate(page) {
   if (location.hash !== `#${page}`) history.replaceState(null, "", `${location.pathname}${location.search}#${page}`);
   renderPage();
   if (page === "transactions") void loadQueuePage();
+  else if (page === "cases") void loadCasesPage();
   else if (page === "overview") void refresh();
   $("sidebar").classList.remove("visible");
   $("menu-toggle").setAttribute("aria-expanded", "false");
@@ -680,7 +690,9 @@ function transactionRequestUrl(queuePage = state.page === "transactions") {
     model_band: state.modelBand,
     disposition: state.disposition,
     sort: state.sort,
-    direction: state.direction < 0 ? "desc" : "asc",
+    direction: state.sort === "case_age"
+      ? state.direction < 0 ? "asc" : "desc"
+      : state.direction < 0 ? "desc" : "asc",
   });
   if (state.currency !== "all") params.set("currency", state.currency);
   if (state.payment !== "all") params.set("payment", state.payment);
@@ -699,13 +711,16 @@ async function refresh({ initial = false, notify = false } = {}) {
       api("/api/v1/model/metadata"),
       api("/api/v1/simulation/status"),
       api("/api/v1/monitoring/drift"),
+      api("/health"),
+      api("/ready"),
+      api("/api/v1/capabilities"),
     ]);
-    const names = ["transactions", "investigations", "metrics", "model metadata", "simulation status", "drift"];
+    const names = ["transactions", "investigations", "metrics", "model metadata", "simulation status", "drift", "application health", "readiness", "capabilities"];
     const failures = results.flatMap((result, index) => result.status === "rejected" ? [`${names[index]}: ${result.reason.message}`] : []);
     if (failures.length === results.length) {
       throw new Error(`All workspace requests failed: ${failures.map((item) => item.split(":")[0]).join(", ")}`);
     }
-    const [tx, cases, metrics, meta, simulation, drift] = results.map((result) => result.status === "fulfilled" ? result.value : null);
+    const [tx, cases, metrics, meta, simulation, drift, health, readiness, capabilities] = results.map((result) => result.status === "fulfilled" ? result.value : null);
     const updatedAt = new Date();
     results.forEach((result, index) => {
       if (result.status === "fulfilled") state.panelUpdated[names[index]] = updatedAt;
@@ -723,6 +738,9 @@ async function refresh({ initial = false, notify = false } = {}) {
     if (meta) state.meta = meta;
     if (simulation) state.simulation = simulation;
     if (drift) state.drift = drift;
+    if (health) state.health = health;
+    if (readiness) state.readiness = readiness;
+    if (capabilities) state.capabilities = capabilities;
     state.lastUpdated = updatedAt;
     $("connection-banner").textContent = failures.length
       ? `Some panels could not refresh (${failures.join("; ")}). Showing the last available data for those panels.`
@@ -730,6 +748,7 @@ async function refresh({ initial = false, notify = false } = {}) {
     $("connection-banner").hidden = failures.length === 0;
     if (state.page === "policy") savePolicyDraft();
     renderPage();
+    if (state.page === "cases") void loadCasesPage();
     const time = (value) => value?.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) || "never";
     const stale = failures.map((failure) => failure.split(":")[0]);
     $("last-updated").textContent = failures.length
@@ -928,7 +947,8 @@ function renderEvidence(r) {
     : state.assistantPending
       ? `<div class="ai-summary" role="status">Selecting evidence for ${esc(label(state.assistantPending))}…</div>`
       : "";
-  const assistant = `<section class="drawer-section"><h3>${icon("spark")}Investigation assistant</h3><p class="view-note">Ask the opt-in model to select case evidence for a specific analyst task. Calculations and final wording remain backend-owned.</p><div class="button-row"><button class="button small" data-assistant-intent="explain_concern" ${state.assistantPending ? "disabled" : ""}>Explain concern</button><button class="button small" data-assistant-intent="challenge_alert" ${state.assistantPending ? "disabled" : ""}>Challenge alert</button><button class="button small" data-assistant-intent="identify_missing_information" ${state.assistantPending ? "disabled" : ""}>Identify missing information</button></div>${assistantResult}</section>`;
+  const assistantUnavailable = !state.capabilities?.assistant_available;
+  const assistant = `<section class="drawer-section"><h3>${icon("spark")}Investigation assistant</h3><p class="view-note">Ask the opt-in model to select case evidence for a specific analyst task. Calculations and final wording remain backend-owned.</p>${assistantUnavailable ? `<p class="view-note" role="status">Assistant unavailable: configure and enable a compatible provider on the backend to activate these actions.</p>` : ""}<div class="button-row"><button class="button small" data-assistant-intent="explain_concern" ${state.assistantPending || assistantUnavailable ? "disabled" : ""}>Explain concern</button><button class="button small" data-assistant-intent="challenge_alert" ${state.assistantPending || assistantUnavailable ? "disabled" : ""}>Challenge alert</button><button class="button small" data-assistant-intent="identify_missing_information" ${state.assistantPending || assistantUnavailable ? "disabled" : ""}>Identify missing information</button></div>${assistantResult}</section>`;
   const shap = r.contributions?.length
     ? `<section class="drawer-section"><h3>${icon("chart")}Local model attribution</h3>${r.contributions
         .map((c) => {
@@ -1211,7 +1231,7 @@ async function streamTick() {
   }
 }
 async function toggleStream() {
-  if (state.streamTimer) {
+  if (state.streamTimer || state.simulation.running) {
     await stopStream();
     toast("Simulation paused.");
     return;
@@ -1302,6 +1322,33 @@ async function loadQueuePage() {
     onError: (error) => toast(`Transaction queue could not load: ${error.message}`, true),
   });
 }
+async function loadCasesPage() {
+  const requestId = ++state.caseSearchRequest;
+  const url = () => {
+    const params = new URLSearchParams({
+      limit: "12",
+      offset: String((state.casePage - 1) * 12),
+      q: state.caseQuery,
+      status: state.caseStatus,
+    });
+    return `/api/v1/investigations?${params.toString()}`;
+  };
+  try {
+    let result = await api(url());
+    if (requestId !== state.caseSearchRequest) return;
+    const lastPage = Math.max(1, Math.ceil(result.total / 12));
+    if (state.casePage > lastPage) {
+      state.casePage = lastPage;
+      result = await api(url());
+      if (requestId !== state.caseSearchRequest) return;
+    }
+    state.cases = result.items;
+    state.caseTotal = result.total;
+    renderPage();
+  } catch (error) {
+    if (requestId === state.caseSearchRequest) toast(`Case inbox could not load: ${error.message}`, true);
+  }
+}
 let inputDebounce;
 document.addEventListener("input", (event) => {
   if (event.target.id === "transaction-search") {
@@ -1317,7 +1364,7 @@ document.addEventListener("input", (event) => {
     state.caseQuery = event.target.value;
     state.casePage = 1;
     clearTimeout(inputDebounce);
-    inputDebounce = setTimeout(renderPage, 180);
+    inputDebounce = setTimeout(loadCasesPage, 180);
   }
   if (event.target.closest("#review-form")) saveReviewDraft();
   if (event.target.closest("#policy-form")) savePolicyDraft();
@@ -1351,7 +1398,7 @@ document.addEventListener("change", (event) => {
   if (id === "case-filter") {
     state.caseStatus = event.target.value;
     state.casePage = 1;
-    renderPage();
+    void loadCasesPage();
   }
   if (event.target.closest("#review-form")) saveReviewDraft();
 });
@@ -1401,7 +1448,7 @@ document.addEventListener("click", async (event) => {
   }
   if (target.dataset.casePage) {
     state.casePage += Number(target.dataset.casePage);
-    renderPage();
+    await loadCasesPage();
     return;
   }
   if (target.dataset.drawerTab) {
@@ -1621,6 +1668,8 @@ async function init() {
     ? location.hash.slice(1)
     : "overview";
   await refresh({ initial: true });
+  if (state.simulation.running && !state.streamTimer)
+    state.streamTimer = setTimeout(streamTick, 6000);
   const transactionId = params.get("transaction");
   if (transactionId && state.meta) await openTransaction(transactionId, params.get("case"));
   if (state.page === "payments") {

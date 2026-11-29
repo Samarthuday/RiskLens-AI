@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 
-from app.main import create_app
+from app.main import RequestGuard, create_app
 from app.schemas import TransactionCreate
 
 
@@ -102,6 +102,12 @@ def test_dashboard_assets_are_served_and_missing_review_does_not_create_audit(tm
     before = app.state.store.monitoring_summary()["audit_event_count"]
     assert client.post("/api/v1/cases/missing/review", json={"decision": "dismissed"}).status_code == 404
     assert app.state.store.monitoring_summary()["audit_event_count"] == before
+
+
+def test_rate_guard_uses_forwarded_client_only_through_configured_proxy():
+    guard = RequestGuard(lambda *_args: None, trusted_proxy_cidrs=("10.0.0.0/8",))
+    assert guard.client_identity("198.51.100.4", "203.0.113.8") == "198.51.100.4"
+    assert guard.client_identity("10.2.3.4", "203.0.113.8, 10.1.2.3") == "203.0.113.8"
 
 
 def test_browser_sessions_isolate_storage_resets_and_simulator_state(tmp_path):

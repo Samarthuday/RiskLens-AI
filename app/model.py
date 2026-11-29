@@ -8,9 +8,6 @@ import time
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-import joblib
-import pandas as pd
-
 from app.features import FEATURE_SCHEMA_VERSION, MODEL_FEATURES
 
 
@@ -31,6 +28,8 @@ def load_artifact(path: Path, expected_sha256: str | None = None) -> tuple[dict 
     if checksum.lower() != expected_sha256.lower():
         return None, "Model artifact SHA-256 does not match RISKLENS_MODEL_SHA256.", checksum
     try:
+        import joblib
+
         artifact = joblib.load(path)
         required = {"preprocessor", "model", "calibrator", "features", "feature_schema_version", "decision_threshold", "alert_rate", "model_version"}
         missing = required - artifact.keys()
@@ -93,13 +92,20 @@ def compatibility_warnings(artifact: dict | None) -> list[str]:
         try:
             installed_version = version(package_name)
         except PackageNotFoundError:
-            continue
+            if package_name != "xgboost":
+                continue
+            try:
+                installed_version = version("xgboost-cpu")
+            except PackageNotFoundError:
+                continue
         if installed_version != source_version:
             warnings.append(f"{package_name} runtime {installed_version} differs from artifact training version {source_version}.")
     return warnings
 
 
 def predict(artifact: dict, vector: dict) -> tuple[float, float]:
+    import pandas as pd
+
     frame = pd.DataFrame([{name: vector[name] for name in artifact["features"]}])
     started = time.perf_counter()
     transformed = artifact["preprocessor"].transform(frame)
