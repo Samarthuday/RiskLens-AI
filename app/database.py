@@ -182,6 +182,16 @@ class Store:
             row = db.execute("SELECT * FROM transactions WHERE transaction_id=?", (transaction_id,)).fetchone()
         return dict(row) if row else None
 
+    def transactions_by_ids(self, transaction_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Fetch many transactions in one query, keyed by id, for evidence validation."""
+        unique_ids = sorted(set(transaction_ids))
+        if not unique_ids:
+            return {}
+        marks = ",".join("?" for _ in unique_ids)
+        with self.connect() as db:
+            rows = db.execute(f"SELECT * FROM transactions WHERE transaction_id IN ({marks})", unique_ids).fetchall()
+        return {row["transaction_id"]: dict(row) for row in rows}
+
     def list_transactions(self, limit: int = 100) -> list[dict[str, Any]]:
         with self.connect() as db:
             rows = db.execute("""
@@ -558,8 +568,16 @@ class Store:
             ids = [row[0] for row in db.execute("SELECT transaction_id FROM transactions WHERE source='simulator'")]
             if ids:
                 marks = ",".join("?" for _ in ids)
+                investigation_ids = [row[0] for row in db.execute(
+                    f"SELECT investigation_id FROM investigations WHERE transaction_id IN ({marks})", ids)]
                 db.execute(f"DELETE FROM investigations WHERE transaction_id IN ({marks})", ids)
                 db.execute(f"DELETE FROM predictions WHERE transaction_id IN ({marks})", ids)
                 db.execute(f"DELETE FROM transactions WHERE transaction_id IN ({marks})", ids)
+                # Demo resets must also clear the audit trail for the rows they remove,
+                # otherwise monitoring counters keep counting deleted cases and tools.
+                db.execute(f"DELETE FROM audit_events WHERE transaction_id IN ({marks})", ids)
+                if investigation_ids:
+                    inv_marks = ",".join("?" for _ in investigation_ids)
+                    db.execute(f"DELETE FROM audit_events WHERE investigation_id IN ({inv_marks})", investigation_ids)
         self.audit(None, None, "demo_transactions_reset", {"removed_transactions": len(ids)})
         return len(ids)

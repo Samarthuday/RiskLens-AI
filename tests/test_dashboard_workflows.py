@@ -242,3 +242,17 @@ def test_razorpay_test_webhook_signature_dedup_and_out_of_order_events(tmp_path,
     by_id = {item["payment_id"]: item for item in listing["items"]}
     assert by_id["pay_late"]["payment_status"] == "authorized"
     assert by_id["pay_same"]["payment_status"] == "authorized"
+
+
+def test_reset_removes_audit_events_for_deleted_demo_cases(tmp_path):
+    app, client = workspace(tmp_path)
+    client.post("/api/v1/simulation/reset?count=4")
+    transaction = client.get("/api/v1/transactions").json()["items"][0]
+    case = client.post("/api/v1/investigations", json={"transaction_id": transaction["transaction_id"]}).json()
+    with app.state.store.connect() as db:
+        before = db.execute("SELECT COUNT(*) FROM audit_events WHERE investigation_id=?", (case["investigation_id"],)).fetchone()[0]
+    assert before > 0
+    client.post("/api/v1/simulation/reset?count=4")
+    with app.state.store.connect() as db:
+        after = db.execute("SELECT COUNT(*) FROM audit_events WHERE investigation_id=?", (case["investigation_id"],)).fetchone()[0]
+    assert after == 0

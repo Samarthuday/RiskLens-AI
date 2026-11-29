@@ -251,11 +251,13 @@ def train(features: Path, metadata_path: Path, config_path: Path, artifact_path:
 
     try:
         code_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip())
+        dirty = bool(subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, text=True
+        ).strip())
     except (OSError, subprocess.CalledProcessError) as error:
         raise RuntimeError("Training requires a committed code revision so the artifact records reproducible code.") from error
     if dirty or len(code_commit) != 40:
-        raise RuntimeError("Commit the training code and configuration before building an artifact.")
+        raise RuntimeError("Commit tracked changes to the training code and configuration before building an artifact.")
 
     packages = {name: version(name) for name in ("numpy", "pandas", "scikit-learn", "xgboost", "duckdb", "pyarrow", "joblib")}
     config_sha256 = hashlib.sha256(config_bytes).hexdigest()
