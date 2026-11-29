@@ -743,3 +743,37 @@ def test_investigation_eval_suite_reports_applicable_denominators():
     assert report["metrics"]["model_claims_absent"] == 1.0
     assert report["metrics"]["injection_text_excluded"] == 1.0
     assert report["metric_denominators"]["expected_indicator_found"] == 6
+
+
+def test_sub_cent_and_high_precision_amounts_investigate_cleanly(tmp_path):
+    client = TestClient(create_app(tmp_path / "missing.joblib", tmp_path / "db.sqlite3"))
+    for index, amount in enumerate((1.2345, 100.004, 12500.0)):
+        transaction_id = f"manual_precision_{index}"
+        created = client.post("/api/v1/transactions", json={
+            "transaction_id": transaction_id,
+            "timestamp": "2025-03-01T12:00:00Z",
+            "sender_id": "acct_precision",
+            "receiver_id": "acct_target",
+            "amount": amount,
+            "payment_currency": "USD",
+            "received_currency": "USD",
+            "sender_location": "US",
+            "receiver_location": "US",
+            "payment_type": "Transfer",
+        })
+        assert created.status_code == 201, created.text
+        response = client.post("/api/v1/investigations", json={"transaction_id": transaction_id})
+        assert response.status_code == 200, response.text
+        amount_evidence = next(item for item in response.json()["evidence"] if item["evidence_id"] == "E-01")
+        assert amount_evidence["numeric_value"] == pytest.approx(amount)
+
+
+def test_request_guard_bounds_client_bucket_memory():
+    from app.main import RequestGuard
+
+    guard = RequestGuard(None, limit_per_minute=5, max_clients=2)
+    for address in ("a", "b", "c"):
+        guard._bucket(address, 100.0)
+    assert len(guard.requests) == 2
+    guard._sweep(161.0)
+    assert guard.requests == {}

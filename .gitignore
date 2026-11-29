@@ -6,7 +6,8 @@ __pycache__/
 .coverage
 htmlcov/
 .env
-data/*.sqlite3
+.vscode/
+data/
 artifacts/*.joblib
 !artifacts/.gitkeep
 dist/

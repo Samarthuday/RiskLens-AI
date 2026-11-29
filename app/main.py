@@ -8,7 +8,7 @@ import os
 import secrets
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -43,40 +43,52 @@ PUBLIC_PATH = ROOT / "public"
 
 
 class RequestGuard(BaseHTTPMiddleware):
-    """Small single-process rate and body-size guard for the local portfolio demo."""
+    """Small single-process rate and body-size guard for the local portfolio demo.
 
-    def __init__(self, app, limit_per_minute: int = 120, trusted_proxy_cidrs: tuple[str, ...] = ()):
+    Client buckets are bounded so distinct source addresses cannot grow process
+    memory without limit.
+    """
+
+    default_max_clients = 10_000
+
+    def __init__(self, app, limit_per_minute: int = 120, max_clients: int | None = None):
         super().__init__(app)
         self.limit = limit_per_minute
-        self.requests: dict[str, deque] = defaultdict(deque)
-        self.trusted_proxies = tuple(ipaddress.ip_network(value, strict=False) for value in trusted_proxy_cidrs)
+        self.max_clients = max(1, max_clients or self.default_max_clients)
+        self.requests: OrderedDict[str, deque] = OrderedDict()
+        self._last_sweep = 0.0
 
-    def client_identity(self, peer_address: str, forwarded_for: str | None) -> str:
-        try:
-            peer = ipaddress.ip_address(peer_address)
-        except ValueError:
-            return peer_address
-        if not any(peer in network for network in self.trusted_proxies) or not forwarded_for:
-            return str(peer)
-        forwarded = []
-        for value in forwarded_for.split(","):
-            try:
-                forwarded.append(ipaddress.ip_address(value.strip()))
-            except ValueError:
-                continue
-        for address in reversed(forwarded):
-            if not any(address in network for network in self.trusted_proxies):
-                return str(address)
-        return str(peer)
+    def _sweep(self, now: float) -> None:
+        """Drop idle client buckets so a busy process does not retain them forever."""
+        for address in list(self.requests):
+            history = self.requests[address]
+            while history and history[0] <= now - 60:
+                history.popleft()
+            if not history:
+                del self.requests[address]
+
+    def _bucket(self, address: str, now: float) -> deque:
+        history = self.requests.get(address)
+        if history is None:
+            if len(self.requests) >= self.max_clients:
+                self.requests.popitem(last=False)
+            history = deque()
+            self.requests[address] = history
+        else:
+            self.requests.move_to_end(address)
+        while history and history[0] <= now - 60:
+            history.popleft()
+        return history
 
     async def dispatch(self, request: Request, call_next):
         if self.limit > 0 and request.url.path.startswith("/api/") and request.url.path not in {"/api/health", "/api/v1/health", "/api/v1/ready"}:
             peer_address = request.client.host if request.client else "unknown"
             address = self.client_identity(peer_address, request.headers.get("x-forwarded-for"))
             now = time.monotonic()
-            history = self.requests[address]
-            while history and history[0] < now - 60:
-                history.popleft()
+            if now - self._last_sweep >= 60:
+                self._sweep(now)
+                self._last_sweep = now
+            history = self._bucket(address, now)
             if len(history) >= self.limit:
                 return JSONResponse({"detail": "Rate limit exceeded; retry in one minute."}, status_code=429, headers={"Retry-After": "60"})
             history.append(now)

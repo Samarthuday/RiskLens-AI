@@ -96,7 +96,7 @@ class InvestigationReport(BaseModel):
     data_mode: Literal["synthetic_demo", "replay", "manual"]
     model_version: str | None = None
     model_risk_probability: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
-    model_risk_score: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False, description="Operational display score (calibrated probability multiplied by 100).")
+    model_risk_score: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False, description="Demo display score (calibrated probability multiplied by 100); not an operational risk score.")
     risk_classification: Literal["low", "medium", "high", "critical", "unavailable"]
     contributions: list[Contribution] | None = None
     explanation_status: Literal["available", "unavailable", "not_requested"]

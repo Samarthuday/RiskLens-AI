@@ -20,6 +20,16 @@ ALLOWED_TOOLS = {
 }
 
 
+def _amount_text(value: float) -> str:
+    """Render an amount without scientific notation or display-rounding loss.
+
+    Evidence statements are re-parsed and compared with the stored numeric value,
+    so the text must carry enough precision for sub-cent and very large amounts.
+    """
+    text = f"{float(value):.12f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
 def validate_report(report: dict, store) -> None:
     """Validate report structure, evidence references, and model claims before persistence."""
     validated = InvestigationReport.model_validate(report)
@@ -48,10 +58,14 @@ def validate_report(report: dict, store) -> None:
     if current is None:
         raise ValueError("investigation transaction is missing")
     current_time = datetime.fromisoformat(current["timestamp"])
+    cited_ids = {source_id for item in validated.evidence for source_id in item.source_transaction_ids}
+    cited_transactions = store.transactions_by_ids(list(cited_ids))
+    retrieved_history: list[dict] | None = None
     for item in validated.evidence:
         if item.tool not in ALLOWED_TOOLS:
             raise ValueError(f"unregistered evidence tool: {item.tool}")
-        if any(store.get_transaction(source_id) is None for source_id in item.source_transaction_ids):
+        missing_sources = [source_id for source_id in item.source_transaction_ids if source_id not in cited_transactions]
+        if missing_sources:
             raise ValueError(f"evidence {item.evidence_id} references a missing transaction")
         call = tool_calls.get(item.tool_call_id)
         if call is None or call.get("tool") != item.tool or not call.get("success"):
@@ -60,7 +74,8 @@ def validate_report(report: dict, store) -> None:
         if source_call is None:
             raise ValueError(f"evidence {item.evidence_id} has no retrieved source record")
         if source_call.get("tool") == "get_feature_history":
-            retrieved_history = store.feature_history(current)
+            if retrieved_history is None:
+                retrieved_history = store.feature_history(current)
             if source_call.get("result_summary", {}).get("record_count") != len(retrieved_history):
                 raise ValueError(f"evidence {item.evidence_id} history result changed after retrieval")
             source_ids = {row["transaction_id"] for row in retrieved_history}
@@ -78,7 +93,7 @@ def validate_report(report: dict, store) -> None:
             expected_value = call["result_summary"][result_key]
             if item.numeric_value is None or expected_value is None or not np.isclose(float(item.numeric_value), float(expected_value), rtol=1e-8, atol=1e-10):
                 raise ValueError(f"evidence {item.evidence_id} numeric value does not match the stored tool result")
-            source_rows = [store.get_transaction(source_id) for source_id in item.source_transaction_ids]
+            source_rows = [cited_transactions[source_id] for source_id in item.source_transaction_ids]
             for row in source_rows:
                 row_time = datetime.fromisoformat(row["timestamp"])
                 if row_time >= current_time and item.claim_key not in {"transaction_amount", "calibrated_probability"}:
@@ -140,7 +155,7 @@ def investigate(store, transaction: dict, artifact: dict | None, request) -> dic
     store.audit(investigation_id, transaction["transaction_id"], "workflow_stage", {"stage": "compute_features", "status": "completed", "duration_ms": (time.perf_counter() - stage_start) * 1000})
     has_amount_baseline = len(sender_30_records) >= 2 and deviation["sender_amount_std_30d"] > 0
     evidence = [
-        {"evidence_id": "E-01", "tool": "get_transaction", "statement": f"Synthetic transaction amount is {transaction_data['amount']:.2f} {transaction_data['payment_currency']}.", "numeric_value": float(transaction_data["amount"]), "source_transaction_ids": [transaction_data["transaction_id"]], "tool_call_id": "TC-01", "source_call_id": "TC-01", "claim_key": "transaction_amount"},
+        {"evidence_id": "E-01", "tool": "get_transaction", "statement": f"Synthetic transaction amount is {_amount_text(transaction_data['amount'])} {transaction_data['payment_currency']}.", "numeric_value": float(transaction_data["amount"]), "source_transaction_ids": [transaction_data["transaction_id"]], "tool_call_id": "TC-01", "source_call_id": "TC-01", "claim_key": "transaction_amount"},
         {"evidence_id": "E-02", "tool": "get_transaction_velocity", "statement": f"{velocity['sender_txn_count_24h']} prior sender transactions in the preceding 24 hours.", "numeric_value": int(velocity["sender_txn_count_24h"]), "source_transaction_ids": [row["transaction_id"] for row in sender_24_records], "tool_call_id": "TC-03", "source_call_id": "TC-02", "claim_key": "sender_velocity_24h"},
         {"evidence_id": "E-03", "tool": "calculate_statistical_deviation", "statement": f"Sender amount z-score against the prior 30-day history is {deviation['sender_amount_zscore']:.3f} across {len(sender_30_records)} comparable transactions." if has_amount_baseline else f"Sender amount comparison unavailable: not assessable from {len(sender_30_records)} comparable prior transactions; at least two with positive variance are required.", "numeric_value": float(deviation["sender_amount_zscore"]), "source_transaction_ids": [row["transaction_id"] for row in sender_30_records], "tool_call_id": "TC-04", "source_call_id": "TC-02", "claim_key": "sender_amount_zscore"},
         {"evidence_id": "E-04", "tool": "get_network_risk_features", "statement": f"Prior sender out-degree is {network['sender_out_degree']}.", "numeric_value": int(network["sender_out_degree"]), "source_transaction_ids": [row["transaction_id"] for row in sender_records], "tool_call_id": "TC-05", "source_call_id": "TC-02", "claim_key": "sender_out_degree"},
